@@ -102,8 +102,15 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
 
 
 def run_role(store: Store, role: str, ref: str) -> None:
-    """Starts `role` on `ref` in this terminal: the process becomes the agent's, so its pid is the session's."""
+    """Starts `role` on `ref` in this terminal: the process becomes the agent's, so its pid is the session's. A worker
+    on a task in `spec` gets the task's worktree (when the task has a repository) and moves it to `working`."""
     agent = agents.adapter(agents.agent_name())
+    if role == "worker":
+        task = store.task(ref)
+        if task.get("repo") and not task.get("worktree"):
+            make_worktree(store, ref, None)
+        if task.get("phase") == "spec":
+            store.set_phase(ref, "working")
     text, folder, env = prompt_for(store, role, ref)
     session = {"role": role, "agent": agent.name, "pid": os.getpid()}
     if role == "lead":

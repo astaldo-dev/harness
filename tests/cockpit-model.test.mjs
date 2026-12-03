@@ -1,0 +1,85 @@
+// The model of the agents graph (script#model of apps/cockpit/index.html): node --test tests/*.test.mjs
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+
+const html = readFileSync(new URL('../apps/cockpit/index.html', import.meta.url), 'utf8')
+const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
+const model = vm.createContext({})
+vm.runInContext(`${source}\nthis.api = { harnessGraph, blockLayout }`, model)
+const { harnessGraph: graphOf, blockLayout } = model.api
+// Values of the vm context have its prototypes: through JSON they compare as plain values here.
+const plain = (value) => JSON.parse(JSON.stringify(value))
+const harnessGraph = (state) => plain(graphOf(state))
+const measure = (text) => text.length * 7
+
+const session = (id, role, state, agents = [], more = {}) => ({ id, role, state, waiting: null, terminal: `t-${id}`, cwd: `/w/${id}`, agents, ...more })
+const task = (id, phase, sessions = [], more = {}) => ({ id, title: `Title of ${id}`, phase, note: null, needs_owner: false, sessions, ...more })
+const lead = { id: 'lead-1', name: 'Billing', dir: '/w' }
+
+test("the lead's lane shows its running agents, the ended ones as +N finished", () => {
+  const graph = harnessGraph({ lead, session: session('L', 'lead', 'working', [
+    { id: 's1', kind: 'subagent', label: 'find', parent: 'L', state: 'running' },
+    { id: 's2', kind: 'subagent', label: 'old', parent: 'L', state: 'ended' },
+    { id: 'c1', kind: 'subagent', label: 'child', parent: 's1', state: 'running' },
+    { id: 'run:r', kind: 'workflow', label: 'check', parent: 'L', state: 'running' },
+    { id: 'w1', kind: 'subagent', label: 'checker', parent: 'run:r', state: 'ended' },
+  ]), tasks: [] })
+  const [block] = graph.blocks
+  assert.equal(block.kind, 'lead')
+  assert.deepEqual(block.nodes.map((n) => [n.kind, n.shape, n.label]), [
+    ['session', 'session', 'Billing'], ['subagent', 'subagent', 'find'], ['subagent', 'detail', 'child'],
+    ['workflow', 'workflow', 'check'], ['subagent', 'arc', 'checker'], ['group', 'group', '+1 finished'],
+  ])
+  assert.equal(graph.live, true)
+  assert.deepEqual(graph.totals, { tasks: 0, sessions: 1, running: 2 })
+})
+
+test('every open task is a row with the sessions of its roles and their running subagents', () => {
+  const graph = harnessGraph({ lead, session: null, tasks: [
+    task('retry', 'working', [session('W', 'worker', 'working', [
+      { id: 'a', kind: 'subagent', label: 'tests', parent: 'W', state: 'running' },
+      { id: 'b', kind: 'subagent', label: 'old', parent: 'W', state: 'ended' },
+    ])]),
+    task('audit', 'spec'),
+  ] })
+  assert.deepEqual(graph.blocks.map((b) => b.id), ['task:retry', 'task:audit'])
+  const [retry, audit] = graph.blocks
+  assert.deepEqual(retry.nodes.map((n) => [n.kind, n.label, n.state]), [
+    ['task', 'Title of retry', 'running'], ['session', 'worker', 'running'], ['subagent', 'tests', 'running'],
+  ])
+  assert.equal(retry.nodes[1].finished, 1)
+  assert.deepEqual(retry.edges.map((e) => [e.from, e.to]), [['t:retry', 's:W'], ['s:W', 'a:W:a']])
+  assert.deepEqual(audit.nodes.map((n) => [n.kind, n.stateLabel, n.state]), [['task', 'spec', 'ended']])
+})
+
+test('a question for the owner flags the task and the graph', () => {
+  const graph = harnessGraph({ lead, session: null, tasks: [task('pick', 'working', [], { needs_owner: true, note: 'Which currency?' })] })
+  const [node] = graph.blocks[0].nodes
+  assert.equal(node.state, 'waiting')
+  assert.equal(node.stateLabel, 'working · ⚑')
+  assert.equal(node.note, 'Which currency?')
+  assert.equal(graph.flag, true)
+})
+
+test('a session waiting for a permission says so; an ended one is only its node', () => {
+  const waiting = harnessGraph({ lead, session: null, tasks: [task('t', 'review', [session('R', 'reviewer', 'waiting', [], { waiting: 'Bash' })])] })
+  assert.equal(waiting.blocks[0].nodes[1].stateLabel, '⚑ waiting: Bash')
+  assert.equal(waiting.flag, true)
+  const ended = harnessGraph({ lead, session: session('L', 'lead', 'ended', [{ id: 's', kind: 'subagent', parent: 'L', state: 'ended' }]), tasks: [] })
+  assert.deepEqual(ended.blocks[0].nodes.map((n) => n.kind), ['session'])
+  assert.equal(ended.live, false)
+})
+
+test('the layout stacks the blocks and wraps the clusters at the width', () => {
+  const agents = Array.from({ length: 6 }, (_, i) => ({ id: `s${i}`, kind: 'subagent', label: `agent ${i}`, parent: 'L', state: 'running' }))
+  const graph = graphOf({ lead, session: session('L', 'lead', 'working', agents), tasks: [task('t', 'working')] })
+  const wide = blockLayout(graph, measure, 5000)
+  const narrow = blockLayout(graph, measure, 300)
+  const y = (layout, id) => layout.nodes.get(id).y
+  assert.equal(new Set(agents.map((a) => y(wide, `a:L:${a.id}`))).size, 1)
+  assert.ok(new Set(agents.map((a) => y(narrow, `a:L:${a.id}`))).size > 1)
+  assert.ok(y(wide, 't:t') > y(wide, 's:L'))
+  assert.ok(y(narrow, 't:t') > Math.max(...agents.map((a) => y(narrow, `a:L:${a.id}`))))
+})

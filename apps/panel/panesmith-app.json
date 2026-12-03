@@ -1,0 +1,15 @@
+{
+  "name": "harness-panel",
+  "title": "Harness",
+  "html": "index.html",
+  "size": "large",
+  "backend": "backend.py",
+  "terminals": {
+    "commands": {
+      "lead": "harness run lead {lead}",
+      "worker": "harness run worker {task}",
+      "reviewer": "harness run reviewer {task}"
+    }
+  },
+  "layouts": true
+}

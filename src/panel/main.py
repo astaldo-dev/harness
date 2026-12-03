@@ -1,0 +1,283 @@
+"""The backend of the control panel of the harness: the tasks of all leads by phase, and the actions on them.
+
+Every `TICK_S` seconds the backend asks Panesmith for the terminals; with the answer it reads the leads and tasks of
+the harness's state and the agent session of each recorded role, and sends `state` when it changed.
+
+From the window:
+- `state`: answers `state`;
+- `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
+  cockpit (`lead-cockpit`); the layout shows;
+- `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
+- `start` (`task`, `role`: `worker` or `reviewer`): runs `harness run <role> <task>` in a new terminal of the lead's
+  layout (of the window's layout for a task without a lead);
+- `show` (`task`, `role`): shows the terminal the role's session runs in.
+
+To the window: `state` (`leads`, `tasks`, `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
+
+Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
+`show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
+whose every `yield` is a request to Panesmith and whose `return` is the error or `None`.
+"""
+
+import json
+import queue
+import re
+import sys
+import threading
+import time
+
+from harness import sessions as sessions_lib
+from harness.store import HarnessError, Store
+
+TICK_S = 2.0
+TIMEOUT_S = 30.0
+MAX_MESSAGE = 1_000_000
+ROLES = ("worker", "reviewer")
+LEAD_NAME = re.compile(r"^\S.{0,23}$")
+TERMINAL = re.compile(r"[^a-z0-9-]+")
+
+
+def terminal_name(role, task):
+    """A terminal's name: lower case letters, digits and dashes."""
+    return TERMINAL.sub("-", f"{role}-{task}".lower()).strip("-")[:40]
+
+
+def lead_tiles(lead):
+    """The layout of a lead: its terminal on the left, its cockpit on the right."""
+    terminal = {"terminal": {"name": "lead", "dir": lead.get("dir"), "run": "lead", "args": {"lead": lead["id"]}}}
+    cockpit = {"window": {"app": "lead-cockpit", "params": {"lead": lead["id"]}, "title": f"{lead['name']} · cockpit"}}
+    if not lead.get("dir"):
+        del terminal["terminal"]["dir"]
+    return {"row": [{"share": 0.4, **terminal}, {"share": 0.6, **cockpit}]}
+
+
+class Panel:
+    def __init__(self, send, store=None, sessions=None, clock=time.monotonic):
+        self.send = send
+        self.store = store or Store()
+        self.sessions = sessions or sessions_lib.Sessions()
+        self.clock = clock
+        self.requests = 0
+        self.asked = None  # the id of the `terminals` request that waits for its answer
+        self.terminals = []
+        self.operation = None  # {"flow", "action", "request", "deadline"}
+        self.last = None
+
+    # -- state -------------------------------------------------------------------------------------------------------
+
+    def request(self, body):
+        self.requests += 1
+        request = str(self.requests)
+        self.send({"panesmith": {"id": request, **body}})
+        return request
+
+    def tick(self):
+        if self.asked is None:
+            self.asked = self.request({"op": "terminals"})
+        self.check_timeout()
+
+    def build(self):
+        live = sessions_lib.registry()
+        table = sessions_lib.parents()
+        shells = [(item.get("id"), item.get("shell")) for item in self.terminals if type(item.get("shell")) is int]
+
+        def terminal_of(pid):
+            return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
+
+        status = self.store.status()
+        names = {lead["id"]: lead["name"] for lead in status["leads"]}
+        pids = set()
+        tasks = []
+        for task in status["tasks"]:
+            recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
+            roles = {}
+            for role in ROLES:
+                session = self.sessions.session(recorded.get(role), live)
+                if isinstance(recorded.get(role), dict):
+                    pids.add(recorded[role].get("pid"))
+                if session is not None:
+                    roles[role] = {"state": session["state"], "waiting": session["waiting"],
+                                   "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
+            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
+                         | {"lead_name": names.get(task.get("lead")), "roles": roles})
+        self.sessions.forget(pids)
+        leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")} for lead in status["leads"]]
+        return {"type": "state", "leads": leads, "tasks": tasks, "error": None}
+
+    def send_state(self, force=False):
+        try:
+            message = self.build()
+        except HarnessError as failure:
+            message = {"type": "state", "leads": [], "tasks": [], "error": str(failure)}
+        if not force and message == self.last:
+            return
+        self.last = message
+        if len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > MAX_MESSAGE:
+            self.send({"type": "error", "error": "The tasks are too many to show."})
+            return
+        self.send(message)
+
+    # -- messages ----------------------------------------------------------------------------------------------------
+
+    def handle(self, message):
+        if isinstance(message, dict) and set(message) == {"panesmith"}:
+            self.answer(message["panesmith"])
+            return
+        kind = message.get("type") if isinstance(message, dict) else None
+        if kind == "state":
+            self.send_state(force=True)
+        elif kind == "new_lead":
+            self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
+        elif kind == "open_lead":
+            self.start_operation(kind, self.open_lead_flow(message.get("lead")))
+        elif kind == "start":
+            self.start_operation(kind, self.start_flow(message.get("task"), message.get("role")))
+        elif kind == "show":
+            self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
+        else:
+            self.send({"type": "error", "error": "invalid window message"})
+
+    def answer(self, body):
+        if not isinstance(body, dict):
+            return
+        if body.get("id") is not None and body.get("id") == self.asked:
+            self.asked = None
+            self.terminals = [item for item in body.get("terminals") or [] if isinstance(item, dict)] if body.get("ok") else []
+            self.send_state()
+            return
+        operation = self.operation
+        if operation is None or body.get("id") != operation["request"]:
+            return
+        self.advance(body)
+
+    # -- actions -----------------------------------------------------------------------------------------------------
+
+    def start_operation(self, action, flow):
+        if self.operation is not None:
+            flow.close()
+            self.send({"type": "result", "action": action, "ok": False, "error": "another action is still running"})
+            return
+        self.operation = {"flow": flow, "action": action, "request": None, "deadline": None}
+        self.advance(None)
+
+    def advance(self, response):
+        operation = self.operation
+        try:
+            body = operation["flow"].send(response)
+        except StopIteration as done:
+            error = done.value
+        except HarnessError as failure:
+            error = str(failure)
+        else:
+            operation["request"] = self.request(body)
+            operation["deadline"] = self.clock() + TIMEOUT_S
+            return
+        self.operation = None
+        self.send({"type": "result", "action": operation["action"], "ok": error is None, "error": error})
+        self.send_state(force=True)
+
+    def check_timeout(self):
+        operation = self.operation
+        if operation is not None and operation["deadline"] is not None and self.clock() >= operation["deadline"]:
+            operation["request"] = None
+            self.advance({"ok": False, "error": f"Panesmith did not answer within {TIMEOUT_S:g} s"})
+
+    @staticmethod
+    def refusal(response):
+        error = response.get("error") if isinstance(response, dict) else None
+        return error if isinstance(error, str) and error else "Panesmith refused the request"
+
+    def open_layout(self, lead):
+        opened = yield {"op": "open-layout", "name": lead["name"], "tiles": lead_tiles(lead), "show": True}
+        if not opened.get("ok"):
+            return self.refusal(opened)
+        if isinstance(opened.get("layout"), str):
+            self.store.set_lead_layout(lead["id"], opened["layout"])
+        return None
+
+    def new_lead_flow(self, name, folder):
+        if not isinstance(name, str) or not LEAD_NAME.match(name.strip()):
+            return "a lead's name has 1 to 24 characters"
+        if folder is not None and not isinstance(folder, str):
+            return "the folder is a path"
+        lead = self.store.new_lead(name.strip(), folder or None)
+        return (yield from self.open_layout(lead))
+
+    def open_lead_flow(self, lead_id):
+        if not isinstance(lead_id, str):
+            return "lead is the id of a lead"
+        lead = self.store.lead(lead_id)
+        if lead.get("layout"):
+            listing = yield {"op": "layouts"}
+            if not listing.get("ok"):
+                return self.refusal(listing)
+            if any(isinstance(item, dict) and item.get("uid") == lead["layout"] for item in listing.get("layouts") or []):
+                shown = yield {"op": "show-layout", "layout": lead["layout"]}
+                return None if shown.get("ok") else self.refusal(shown)
+        return (yield from self.open_layout(lead))
+
+    def start_flow(self, task_id, role):
+        if role not in ROLES or not isinstance(task_id, str):
+            return "start a worker or a reviewer of a task"
+        task = self.store.task(task_id)
+        run = {"op": "run", "command": role, "args": {"task": task_id}, "name": terminal_name(role, task_id)}
+        folder = task.get("worktree") or task.get("repo")
+        if folder:
+            run["dir"] = folder
+        if task.get("lead"):
+            layout = self.store.lead(task["lead"]).get("layout")
+            if layout:
+                run["layout"] = layout
+        started = yield run
+        return None if started.get("ok") else self.refusal(started)
+
+    def show_flow(self, task_id, role):
+        if role not in ROLES or not isinstance(task_id, str):
+            return "show a worker or a reviewer of a task"
+        task = next((item for item in (self.last or {}).get("tasks", []) if item.get("id") == task_id), None)
+        terminal = ((task or {}).get("roles", {}).get(role) or {}).get("terminal")
+        if terminal is None:
+            return f"the {role} of {task_id} runs in no terminal"
+        shown = yield {"op": "show", "terminal": terminal}
+        return None if shown.get("ok") else self.refusal(shown)
+
+
+def main(argv, script):
+    send_lock = threading.Lock()
+
+    def send(message):
+        data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        with send_lock:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+    panel = Panel(send)
+    lines = queue.Queue()
+
+    def read_stdin():
+        for raw in sys.stdin.buffer:
+            line = raw.decode("utf-8", errors="replace")
+            if line.strip():
+                lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=read_stdin, daemon=True).start()
+    next_tick = time.monotonic()
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=max(0.0, next_tick - time.monotonic()))
+            except queue.Empty:
+                line = ""
+            if line is None:
+                return 0
+            if line:
+                try:
+                    panel.handle(json.loads(line))
+                except ValueError:
+                    send({"type": "error", "error": "invalid window message"})
+            if time.monotonic() >= next_tick:
+                panel.tick()
+                next_tick = time.monotonic() + TICK_S
+    except BrokenPipeError:
+        return 0

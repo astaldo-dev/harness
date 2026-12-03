@@ -1,0 +1,8 @@
+{
+  "name": "lead-cockpit",
+  "title": "Lead cockpit",
+  "html": "index.html",
+  "size": "large",
+  "backend": "backend.py",
+  "terminals": {}
+}

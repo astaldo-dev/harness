@@ -1,0 +1,79 @@
+import json
+import os
+from pathlib import Path
+from unittest import mock
+
+from helpers import TempCase
+
+from cockpit import main as cockpit_main
+from harness import sessions as sessions_lib
+from harness.store import Store
+
+
+class Sink:
+    def __init__(self):
+        self.posted = []
+
+    def post(self, item):
+        self.posted.append(item)
+
+
+class CockpitTest(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.store = Store(self.base / "state")
+        self.claude = self.base / "claude"
+        patcher = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def register(self, pid, session, status="busy", **more):
+        (self.claude / "sessions").mkdir(parents=True, exist_ok=True)
+        entry = {"pid": pid, "sessionId": session, "status": status, "cwd": f"/w/{session}", **more}
+        (self.claude / "sessions" / f"{pid}.json").write_text(json.dumps(entry))
+        project = self.claude / "projects" / "p"
+        (project / session / "subagents").mkdir(parents=True, exist_ok=True)
+        (project / f"{session}.jsonl").write_text("")
+        return project / session
+
+    def test_the_lead_its_open_tasks_and_the_sessions_of_their_roles(self):
+        lead = self.store.new_lead("Billing", str(self.base))
+        open_task = self.store.new_task("Retry", lead["id"])
+        self.store.set_phase(open_task["id"], "working")
+        done = self.store.new_task("Old", lead["id"])
+        self.store.set_phase(done["id"], "done")
+        self.store.new_task("Of another lead")
+        me = os.getpid()
+        self.store.set_session("task", open_task["id"], "worker", {"role": "worker", "agent": "claude", "pid": me})
+        folder = self.register(me, "S1")
+        (folder / "subagents" / "agent-x.jsonl").write_text("")
+        (folder / "subagents" / "agent-x.meta.json").write_text(json.dumps({"description": "run tests"}))
+        files = Sink()
+        cockpit = cockpit_main.Cockpit(lambda message: None, files, lead["id"], store=self.store)
+        terminals = [{"id": "t7", "shell": os.getppid()}]
+        with mock.patch.object(sessions_lib, "parents", return_value={me: os.getppid()}):
+            state = cockpit.build(terminals)
+        self.assertEqual(state["lead"]["name"], "Billing")
+        self.assertIsNone(state["session"])
+        self.assertEqual([task["id"] for task in state["tasks"]], [open_task["id"]])
+        [worker] = state["tasks"][0]["sessions"]
+        self.assertEqual((worker["id"], worker["role"], worker["state"], worker["terminal"]), ("S1", "worker", "working", "t7"))
+        self.assertEqual([(a["label"], a["state"]) for a in worker["agents"]], [("run tests", "running")])
+        self.assertNotIn("tokens", json.dumps(state))
+        # The session ended: it stays, ended, without a terminal.
+        (self.claude / "sessions" / f"{me}.json").unlink()
+        state = cockpit.build(terminals)
+        self.assertEqual((state["tasks"][0]["sessions"][0]["state"], state["tasks"][0]["sessions"][0]["terminal"]), ("ended", None))
+        # Files gets the lead's folder.
+        cockpit.update(terminals)
+        self.assertEqual(files.posted[-1], ("sessions", [str(self.base)]))
+
+    def test_a_window_without_a_lead_or_with_an_unknown_one_says_so(self):
+        cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), None, store=self.store)
+        self.assertEqual(cockpit.build([])["error"], "This window shows no lead.")
+        sent = []
+        unknown = cockpit_main.Cockpit(sent.append, Sink(), "lead-none", store=self.store)
+        unknown.update([])
+        self.assertIn("no lead lead-none", sent[-1]["error"])
+        self.assertEqual(cockpit_main.lead_of('{"lead": "lead-1"}'), "lead-1")
+        self.assertIsNone(cockpit_main.lead_of("not json"))

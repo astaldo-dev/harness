@@ -1,0 +1,258 @@
+"""The backend of a lead's cockpit: its agents graph, Files and Git.
+
+The window's params name the lead (`{"lead": "<lead id>"}`, in `PANESMITH_PARAMS`). Every `TICK_S` seconds the backend
+asks Panesmith for the terminals (`{"panesmith": {"id", "op": "terminals"}}`); with the answer it reads the lead and
+its open tasks from the harness's state, the agent session of each recorded role (`harness.sessions`) and which
+terminal each session runs in. The window gets `state` when it changed; Files gets the lead's folder and the
+worktrees of its open tasks as roots, and the roots of Files are the tabs of Git.
+
+From the window: `state` (answers `state`), the messages of Files (`files.MESSAGE_TYPES`) and of Git
+(`git.MESSAGE_TYPES`); another `type` is an `error`. To the window: `state` (`lead`, `session`, `tasks`, `error`),
+`error` (`error`), and the messages of Files and Git.
+
+`backend.py --search` is the search child of Files.
+"""
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+from pathlib import Path
+
+from cockpit import files as files_lib
+from cockpit import git as git_lib
+from harness import sessions as sessions_lib
+from harness.store import HarnessError, Store
+
+TICK_S = 2.0
+STOP_S = 5.0
+MAX_MESSAGE = 1_000_000
+ROLES = ("worker", "reviewer")
+
+
+def lead_of(params):
+    """The lead the window shows, from its params."""
+    try:
+        data = json.loads(params or "null")
+    except ValueError:
+        return None
+    lead = data.get("lead") if isinstance(data, dict) else None
+    return lead if isinstance(lead, str) else None
+
+
+class Cockpit:
+    """Asks for the terminals and answers `state`. The state is built in a thread of its own (`serve`): reading the
+    sessions takes a moment, and the window, Files and Git do not wait for it."""
+
+    def __init__(self, send, files, lead, store=None, sessions=None):
+        self.send = send
+        self.files = files
+        self.lead = lead
+        self.store = store or Store()
+        self.sessions = sessions or sessions_lib.Sessions()
+        self.inbox = queue.Queue()
+        self.lock = threading.Lock()
+        self.asked = 0
+        self.waiting = False
+        self.current = None  # the last state, `None` before the first
+        self.last = None  # the last `state` sent
+
+    def ask(self):
+        if self.waiting:
+            return
+        self.asked += 1
+        self.waiting = True
+        self.send({"panesmith": {"id": self.asked, "op": "terminals"}})
+
+    def answer(self, reply):
+        if not isinstance(reply, dict) or reply.get("id") != self.asked:
+            return
+        terminals = reply.get("terminals") if reply.get("ok") is True else []
+        self.inbox.put([item for item in terminals or [] if isinstance(item, dict)])
+
+    def serve(self):
+        while True:
+            terminals = self.inbox.get()
+            if terminals is None:
+                return
+            self.update(terminals)
+            self.waiting = False
+
+    def build(self, terminals):
+        """The lead, its session and its open tasks with the sessions of their roles."""
+        if self.lead is None:
+            return {"lead": None, "session": None, "tasks": [], "error": "This window shows no lead."}
+        lead = self.store.lead(self.lead)
+        live = sessions_lib.registry()
+        table = sessions_lib.parents()
+        shells = [(item.get("id"), item.get("shell")) for item in terminals if type(item.get("shell")) is int]
+
+        def terminal_of(pid):
+            return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
+
+        def with_terminal(session):
+            if session is not None:
+                session["terminal"] = terminal_of(session["pid"]) if session["state"] != "ended" else None
+            return session
+
+        pids = set()
+        lead_session = with_terminal(self.sessions.session(lead.get("session"), live))
+        if isinstance(lead.get("session"), dict):
+            pids.add(lead["session"].get("pid"))
+        tasks = []
+        for task in self.store.tasks():
+            if task.get("lead") != self.lead or task.get("phase") == "done":
+                continue
+            recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
+            found = []
+            for role in ROLES:
+                session = with_terminal(self.sessions.session(recorded.get(role), live))
+                if isinstance(recorded.get(role), dict):
+                    pids.add(recorded[role].get("pid"))
+                if session is not None:
+                    found.append(session)
+            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "branch", "worktree")}
+                         | {"sessions": found})
+        self.sessions.forget(pids)
+        return {"lead": {key: lead.get(key) for key in ("id", "name", "dir")}, "session": lead_session,
+                "tasks": tasks, "error": None}
+
+    def update(self, terminals):
+        try:
+            current = self.build(terminals)
+        except HarnessError as failure:
+            current = {**(self.current or {"lead": None, "session": None, "tasks": []}), "error": str(failure)}
+        except Exception as failure:  # the window keeps what it had and shows why
+            print(f"error: cockpit: {failure!r}", file=sys.stderr)
+            current = {**(self.current or {"lead": None, "session": None, "tasks": []}), "error": f"Reading the lead failed: {failure}"}
+        with self.lock:
+            self.current = current
+        lead = current.get("lead") or {}
+        roots = [lead["dir"]] if lead.get("dir") else []
+        roots += [task["worktree"] for task in current.get("tasks", []) if task.get("worktree")]
+        self.files.post(("sessions", roots))
+        self.send_state()
+
+    def message(self):
+        return {"type": "state", **(self.current or {"lead": None, "session": None, "tasks": [], "error": None})}
+
+    def send_state(self, force=False):
+        with self.lock:
+            message = self.message()
+            if not force and message == self.last:
+                return
+            self.last = message
+        if len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > MAX_MESSAGE:
+            self.send({"type": "error", "error": "The lead's state is too large to show."})
+            return
+        self.send(message)
+
+
+class FilesUnavailable:
+    """Instead of `Files` when it cannot start: the window's messages of Files get `files_error`."""
+
+    def __init__(self, error, send):
+        self.error = error
+        self.send = send
+
+    def post(self, item):
+        if item is not None and item[0] == "message":
+            self.send({"type": "files_error", "error": self.error})
+
+
+def main(argv, script):
+    if argv[1:] == ["--search"]:
+        return files_lib.search_main(argv[1:])
+    send_lock = threading.Lock()
+
+    def send(message):
+        # Bytes, not text: a strict stdout would end the backend at a file name that is not UTF-8.
+        data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        with send_lock:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+    here = Path.cwd()  # the window's folder
+    git = git_lib.Git(here / "git.json", send)
+    git.start()
+
+    def send_files(message):
+        send(message)
+        if message.get("type") == "roots":
+            git.post(("roots", [{"id": root["id"], "path": root["path"], "missing": root["missing"]}
+                                for root in message["roots"]]))
+
+    search = [sys.executable, "-I", os.path.abspath(script), "--search"]
+    try:
+        files = files_lib.Files(here / "files.json", send_files, search)
+    except OSError as error:
+        print(f"error: files: {error}", file=sys.stderr)
+        files = FilesUnavailable(f"watching files: {error.strerror or error}", send)
+        git.post(("roots", []))
+    else:
+        files.start()
+    cockpit = Cockpit(send, files, lead_of(os.environ.get("PANESMITH_PARAMS")))
+    threads = [threading.Thread(target=cockpit.serve, daemon=True)]
+    if isinstance(files, files_lib.Files):
+        threads.append(threading.Thread(target=files.serve, daemon=True))
+    threads.append(threading.Thread(target=git.serve, daemon=True))
+    for thread in threads:
+        thread.start()
+    lines = queue.Queue()
+
+    def read_stdin():
+        for raw in sys.stdin.buffer:
+            line = raw.decode("utf-8", errors="replace")
+            if line.strip():
+                lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=read_stdin, daemon=True).start()
+    next_tick = time.monotonic()
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=max(0.0, next_tick - time.monotonic()))
+            except queue.Empty:
+                line = ""
+            if line is None:
+                files.post(None)
+                git.post(None)
+                cockpit.inbox.put(None)
+                for thread in threads:
+                    thread.join(STOP_S)
+                return 0
+            if line:
+                route(line, cockpit, files, git, send)
+            if time.monotonic() >= next_tick:
+                cockpit.ask()
+                next_tick = time.monotonic() + TICK_S
+    except BrokenPipeError:
+        return 0
+    finally:
+        git.stop_net()
+        if isinstance(files, files_lib.Files):
+            files.cancel_search()
+
+
+def route(line, cockpit, files, git, send):
+    """A line on stdin: Panesmith's answer, or a message of the window for the cockpit, Files or Git."""
+    try:
+        message = json.loads(line)
+    except ValueError:
+        send({"type": "error", "error": "invalid window message"})
+        return
+    if isinstance(message, dict) and set(message) == {"panesmith"}:
+        cockpit.answer(message["panesmith"])
+        return
+    kind = message.get("type") if isinstance(message, dict) else None
+    if kind == "state":
+        cockpit.send_state(force=True)
+    elif kind in files_lib.MESSAGE_TYPES:
+        files.post(("message", message))
+    elif kind in git_lib.MESSAGE_TYPES:
+        git.post(("message", message))
+    else:
+        send({"type": "error", "error": "invalid window message"})

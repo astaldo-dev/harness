@@ -107,6 +107,17 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no repository", err)
 
+    def test_a_worker_on_a_task_in_spec_makes_its_worktree_and_starts_the_work(self):
+        repo = repository()
+        _, task, _ = self.harness("task", "new", "Retry", "--repo", repo)
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        with mock.patch("os.execvp"):
+            self.assertEqual(self.harness("run", "worker", task)[0], 0)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["phase"], shown["branch"]), ("working", f"harness/{task}"))
+        self.assertTrue(Path(shown["worktree"]).is_dir())
+
     def test_a_role_starts_its_agent_in_the_folder_of_its_task_with_its_first_message(self):
         repo = repository()
         _, task, _ = self.harness("task", "new", "Retry", "--repo", repo)

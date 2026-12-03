@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness</title>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* theme-tokens:begin */
+:root {
+  --bg: #f4f4f5;
+  --card: #ffffff;
+  --inset: #fafafa;
+  --control: #f4f4f5;
+  --text: #18181b;
+  --muted: #52525b;
+  --faint: #71717a;
+  --line: rgba(0, 0, 0, .08);
+  --line-strong: rgba(0, 0, 0, .14);
+  --accent: #0a6fc2;
+  --on-accent: #ffffff;
+  --spec: #b45309;
+  --approved: #52525b;
+  --implement: #0a6fc2;
+  --review: #0a6fc2;
+  --verify: #0a6fc2;
+  --ready: #047857;
+  --pr: #7c3aed;
+  --rebase: #0a6fc2;
+  --blocked: #dc2626;
+  --pink: #be185d;
+  --done: #52525b;
+  --sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --radius-panel: 12px;
+  --radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #08090a;
+    --card: #0e0f11;
+    --inset: #141518;
+    --control: #1b1c20;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --faint: #6b6b76;
+    --line: rgba(255, 255, 255, .08);
+    --line-strong: rgba(255, 255, 255, .14);
+    --accent: #7cc4ff;
+    --on-accent: #08090a;
+    --spec: #fbbf24;
+    --approved: #a1a1aa;
+    --implement: #7cc4ff;
+    --review: #7cc4ff;
+    --verify: #7cc4ff;
+    --ready: #6ee7b7;
+    --pr: #c4b5fd;
+    --rebase: #7cc4ff;
+    --blocked: #f87171;
+    --pink: #f9a8d4;
+    --done: #a1a1aa;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.55 var(--sans); }
+h1, h2 { font: inherit; font-weight: 600; margin: 0; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--muted); }
+.num { font-variant-numeric: tabular-nums; }
+
+/* A pill: text in its tone, the background the tone at 12 %. */
+.pill, .badge {
+  --tone: var(--accent);
+  display: inline-block; padding: 1px 9px; border-radius: 999px;
+  font-size: 12px; line-height: 18px; white-space: nowrap;
+  color: var(--tone); background: color-mix(in srgb, var(--tone) 12%, transparent);
+}
+.pill.neutral { --tone: var(--muted); }
+[data-phase="spec"] { --phase: var(--spec); }
+[data-phase="approved"] { --phase: var(--approved); }
+[data-phase="implement"] { --phase: var(--implement); }
+[data-phase="review"] { --phase: var(--review); }
+[data-phase="verify"] { --phase: var(--verify); }
+[data-phase="ready"] { --phase: var(--ready); }
+[data-phase="pr"] { --phase: var(--pr); }
+[data-phase="rebase"] { --phase: var(--rebase); }
+[data-phase="blocked"] { --phase: var(--blocked); }
+[data-phase="done"] { --phase: var(--done); }
+.badge { --tone: var(--phase, var(--muted)); }
+
+/* The dot of a running session pulses slowly; windows draw it with ::before. */
+@keyframes breathe { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+
+button, input {
+  font: inherit; font-size: 13px; color: var(--text); background: var(--control);
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 12px;
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--line-strong); }
+button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--control)); border-color: transparent; }
+input { border-radius: var(--radius); }
+
+.band {
+  flex: none; margin: 0; padding: 8px 16px;
+  color: var(--blocked); background: color-mix(in srgb, var(--blocked) 10%, var(--bg));
+  border-bottom: 1px solid var(--line);
+  font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.empty { padding: 16px; color: var(--muted); text-align: center; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-track { background: transparent; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
+button, input { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 10px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--line-strong); }
+button.primary { background: var(--text); color: var(--bg); border-color: transparent; font-weight: 500; }
+button:disabled { opacity: .5; cursor: default; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.band { margin: 0; padding: 8px 16px; background: color-mix(in srgb, var(--blocked) 12%, var(--card)); color: var(--blocked); border-bottom: 1px solid var(--line); }
+.band[hidden] { display: none; }
+#app { display: flex; flex-direction: column; height: 100%; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 14px 16px 10px; }
+header h1 { font-size: 19px; font-weight: 600; margin: 0; }
+header .spacer { flex: 1; }
+.count { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+#new-lead { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 16px 10px; }
+#new-lead[hidden] { display: none; }
+#new-lead .folder { color: var(--muted); font-family: var(--mono); font-size: 12px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#leads { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 12px; }
+.lead { display: inline-flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+.lead button { border-radius: 999px; padding: 1px 10px; font-size: 12px; }
+#board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 0 16px 16px; }
+.column { display: flex; flex-direction: column; min-height: 0; background: var(--inset); border: 1px solid var(--line); border-radius: var(--radius-panel); }
+.column h2 { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 10px 12px 6px; font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.column .cards { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 10px 10px; }
+.empty { color: var(--faint); font-size: 13px; padding: 4px 2px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 6px; }
+.card.owner { border-color: color-mix(in srgb, var(--blocked) 55%, var(--line)); }
+.card .title { font-weight: 600; overflow-wrap: anywhere; }
+.card .meta { color: var(--faint); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+.card .note { color: var(--muted); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.card.owner .note { color: var(--blocked); }
+.card .roles { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.state { display: inline-flex; align-items: center; gap: 5px; font: 500 10.5px var(--mono); letter-spacing: .05em; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--tone) 12%, transparent); color: var(--tone); --tone: var(--muted); }
+.state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.state.working { --tone: var(--accent); }
+.state.waiting { --tone: var(--blocked); }
+.card .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.card .actions button { font-size: 12px; padding: 2px 10px; }
+#done { padding: 0 16px 16px; }
+#done ul { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 2px; }
+#done li { color: var(--muted); font-size: 13px; }
+@media (max-width: 760px) { #board { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <p id="error" class="band" hidden></p>
+  <header>
+    <h1>Harness</h1>
+    <span class="count" id="count"></span>
+    <span class="spacer"></span>
+    <button type="button" id="done-toggle" aria-pressed="false">Done</button>
+    <button type="button" class="primary" id="new-lead-button">New lead</button>
+  </header>
+  <form id="new-lead" hidden>
+    <input id="lead-name" maxlength="24" placeholder="Name of the lead" aria-label="Name of the lead" required>
+    <button type="button" id="lead-folder">Folder…</button>
+    <span class="folder" id="lead-folder-path">no folder</span>
+    <button type="submit" class="primary">Create</button>
+    <button type="button" id="lead-cancel">Cancel</button>
+  </form>
+  <div id="leads"></div>
+  <main id="board"></main>
+  <section id="done" hidden></section>
+</div>
+
+<script id="model">
+// The model of the panel: pure functions of the backend's `state`.
+const COLUMNS = [['spec', 'Spec'], ['working', 'Working'], ['review', 'Review']]
+const STATE_LABELS = { working: 'working', idle: 'waiting for input', waiting: 'waiting for permission', ended: 'ended' }
+
+// What a task's card offers: show a role's terminal, or start it.
+function actionsOf(task) {
+  const roles = task.roles || {}
+  const running = (role) => roles[role] && roles[role].state !== 'ended'
+  const actions = []
+  const offer = (role) => {
+    if (running(role) && roles[role].terminal) actions.push({ kind: 'show', role, label: `Show ${role}` })
+    else if (!running(role)) actions.push({ kind: 'start', role, label: roles[role] ? `Start ${role} again` : `Start ${role}` })
+  }
+  if (task.phase === 'spec' || task.phase === 'working') offer('worker')
+  if (task.phase === 'review') {
+    offer('reviewer')
+    if (running('worker') && roles.worker.terminal) actions.push({ kind: 'show', role: 'worker', label: 'Show worker' })
+  }
+  return actions
+}
+
+// The open tasks by column, a task for the owner first; the done ones apart.
+function boardOf(state) {
+  const tasks = state && Array.isArray(state.tasks) ? state.tasks : []
+  const columns = COLUMNS.map(([phase, title]) => ({
+    phase, title,
+    tasks: tasks.filter((t) => t.phase === phase).sort((a, b) => Number(b.needs_owner === true) - Number(a.needs_owner === true)),
+  }))
+  return { columns, done: tasks.filter((t) => t.phase === 'done'), open: tasks.filter((t) => t.phase !== 'done').length }
+}
+</script>
+
+<script>
+const $ = (id) => document.getElementById(id)
+let current = null
+let showDone = false
+let folder = null
+
+function el(tag, className, text) {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  if (text !== undefined && text !== null) node.textContent = text
+  return node
+}
+
+function showError(text) {
+  $('error').textContent = text
+  $('error').hidden = !text
+}
+
+function send(message) {
+  panesmith.backend.send(message)
+}
+
+function card(task) {
+  const node = el('div', `card${task.needs_owner ? ' owner' : ''}`)
+  node.dataset.task = task.id
+  node.append(el('div', 'title', task.title))
+  node.append(el('div', 'meta', [task.id, task.lead_name, task.branch].filter(Boolean).join(' · ')))
+  if (task.note) node.append(el('div', 'note', `${task.needs_owner ? '⚑ ' : ''}${task.note}`))
+  const roles = el('div', 'roles')
+  for (const [role, session] of Object.entries(task.roles || {})) {
+    const label = STATE_LABELS[session.state] || session.state
+    roles.append(el('span', `state ${session.state}`, `${role} · ${session.state === 'waiting' && session.waiting ? `waiting: ${session.waiting}` : label}`))
+  }
+  if (roles.childElementCount) node.append(roles)
+  const actions = el('div', 'actions')
+  for (const action of actionsOf(task)) {
+    const button = el('button', null, action.label)
+    button.type = 'button'
+    button.addEventListener('click', () => send({ type: action.kind, task: task.id, role: action.role }))
+    actions.append(button)
+  }
+  if (actions.childElementCount) node.append(actions)
+  return node
+}
+
+function render() {
+  if (!current) return
+  showError(current.error)
+  const board = boardOf(current)
+  $('count').textContent = `${board.open} open · ${board.done.length} done`
+  const leads = Array.isArray(current.leads) ? current.leads : []
+  $('leads').replaceChildren(...leads.map((lead) => {
+    const chip = el('span', 'lead')
+    chip.append(el('span', null, lead.name))
+    const open = el('button', null, 'Open')
+    open.type = 'button'
+    open.title = lead.dir ? `${lead.name} in ${lead.dir}` : lead.name
+    open.addEventListener('click', () => send({ type: 'open_lead', lead: lead.id }))
+    chip.append(open)
+    return chip
+  }))
+  $('board').replaceChildren(...board.columns.map((column) => {
+    const node = el('section', 'column')
+    const head = el('h2', null, column.title)
+    head.append(el('span', null, String(column.tasks.length)))
+    const cards = el('div', 'cards')
+    if (column.tasks.length) cards.append(...column.tasks.map(card))
+    else cards.append(el('div', 'empty', column.phase === 'spec' ? 'A lead writes the specs of its tasks here.' : 'Nothing here.'))
+    node.append(head, cards)
+    return node
+  }))
+  $('done').hidden = !showDone
+  const list = el('ul')
+  list.append(...board.done.map((task) => el('li', null, `${task.title} · ${task.id}`)))
+  $('done').replaceChildren(el('h2', 'count', `Done (${board.done.length})`), list)
+}
+
+$('done-toggle').addEventListener('click', () => {
+  showDone = !showDone
+  $('done-toggle').setAttribute('aria-pressed', String(showDone))
+  render()
+})
+$('new-lead-button').addEventListener('click', () => {
+  $('new-lead').hidden = false
+  $('lead-name').focus()
+})
+$('lead-cancel').addEventListener('click', () => { $('new-lead').hidden = true })
+$('lead-folder').addEventListener('click', () => {
+  Promise.resolve(panesmith.pickFolder()).then((path) => {
+    if (typeof path === 'string' && path) {
+      folder = path
+      $('lead-folder-path').textContent = path
+    }
+  }).catch((error) => showError(`No folder: ${(error && error.message) || error}`))
+})
+$('new-lead').addEventListener('submit', (event) => {
+  event.preventDefault()
+  const name = $('lead-name').value.trim()
+  if (!name) return
+  send({ type: 'new_lead', name, dir: folder })
+  $('new-lead').hidden = true
+  $('lead-name').value = ''
+})
+
+panesmith.backend.onMessage((message) => {
+  if (!message || typeof message !== 'object') return
+  if (message.type === 'state') {
+    current = message
+    render()
+  } else if (message.type === 'result') {
+    if (!message.ok) showError(message.error)
+  } else if (message.type === 'error') {
+    showError(message.error)
+  }
+})
+panesmith.backend.onExit((info) => showError(`backend exited (code ${info && info.code}): ${(info && info.error) || ''}`))
+send({ type: 'state' })
+</script>
+</body>
+</html>

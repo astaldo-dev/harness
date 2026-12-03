@@ -1,0 +1,24 @@
+{
+  "name": "harness",
+  "title": "Panesmith harness",
+  "description": "A lead plans with you, workers do one task each in a worktree of their own, a reviewer checks every change: the control panel of the tasks and the cockpit of each lead.",
+  "protocol": 1,
+  "apps": [
+    "apps/panel",
+    "apps/cockpit"
+  ],
+  "layouts": [
+    "layouts/harness.json"
+  ],
+  "start": "layouts/harness.json",
+  "requires": {
+    "platforms": [
+      "linux",
+      "macos"
+    ],
+    "programs": [
+      "git",
+      "python3"
+    ]
+  }
+}

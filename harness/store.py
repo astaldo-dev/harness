@@ -147,6 +147,7 @@ class Store:
                 "name": name,
                 "dir": str(Path(folder).expanduser().resolve()) if folder else None,
                 "created": now(),
+                "layout": None,
                 "session": None,
             }
             write_json(self.lead_path(lead["id"]), lead)
@@ -244,6 +245,14 @@ class Store:
             record["note"] = note
 
         return self.update_task(task, change)
+
+    def set_lead_layout(self, lead: str, layout: str | None) -> dict:
+        """The Panesmith layout the lead works in, by its uid."""
+        with self.locked():
+            record = self.lead(lead)
+            record["layout"] = layout
+            write_json(self.lead_path(lead), record)
+        return record
 
     def set_session(self, kind: str, ref: str, role: str, session: dict) -> None:
         """The session of `role` that now runs on lead or task `ref`; it replaces the one before."""

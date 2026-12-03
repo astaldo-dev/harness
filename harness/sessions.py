@@ -1,0 +1,212 @@
+"""The agent sessions of the harness, as the cockpit shows them: read only, from what the agent writes.
+
+`harness run` replaces itself with the agent, so the process the harness recorded for a role is the agent's. For
+Claude Code its registry, `~/.claude/sessions/<pid>.json`, gives the session of that process; the files of the
+session give its subagents and workflows:
+
+- the transcript `~/.claude/projects/<project>/<session>.jsonl`;
+- its subagents `<project>/<session>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json` (`agentType`,
+  `description`, `parentAgentId`, `finished`);
+- its workflow runs: agents in `<project>/<session>/subagents/workflows/<run>/` with a `journal.jsonl`, and the record
+  of a finished run in `<project>/<session>/workflows/<run>.json` (`status`, `workflowName`).
+
+A subagent runs while the session works, its meta has no `finished: true` and its transcript changed in the last
+`ACTIVE_S` seconds. A workflow runs while the session lives and the run has no record; its agent runs while the run
+runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
+"""
+
+import glob
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+ACTIVE_S = 120  # a subagent whose transcript did not change for longer has ended
+STATES = {"busy": "working", "working": "working", "idle": "idle", "shell": "idle"}
+
+
+def claude_dir():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+
+
+def read_json(path):
+    """The object in a JSON file, or `None` when it is missing, unreadable or no object."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_jsonl(path):
+    """The objects of a JSON Lines file; unreadable lines (a line being written) are skipped."""
+    found = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    found.append(item)
+    except OSError:
+        pass
+    return found
+
+
+def alive(pid):
+    """Process `pid` runs."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def parents():
+    """`{pid: parent pid}` of every process, from `ps` (Linux and macOS)."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.decode("ascii", "replace").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            table[int(fields[0])] = int(fields[1])
+    return table
+
+
+def under(pid, ancestor, table):
+    """`pid` is `ancestor` or runs under it."""
+    seen = set()
+    while pid and pid not in seen:
+        if pid == ancestor:
+            return True
+        seen.add(pid)
+        pid = table.get(pid)
+    return False
+
+
+def registry():
+    """Claude Code's registry of live sessions: `{pid: entry}`."""
+    found = {}
+    for path in sorted(glob.glob(str(claude_dir() / "sessions" / "*.json"))):
+        entry = read_json(path)
+        if entry and isinstance(entry.get("sessionId"), str) and type(entry.get("pid")) is int and alive(entry["pid"]):
+            found[entry["pid"]] = entry
+    return found
+
+
+def session_state(entry):
+    """`(state, waiting)` of a live session: `working`, `waiting` (for the user, e.g. a permission) or `idle`."""
+    waiting = entry.get("waitingFor")
+    if isinstance(waiting, str) and waiting:
+        return "waiting", waiting
+    return STATES.get(entry.get("status"), "idle"), None
+
+
+def transcript(session):
+    """The transcript of a session, or `None` before Claude Code wrote it."""
+    found = sorted(glob.glob(str(claude_dir() / "projects" / "*" / f"{glob.escape(session)}.jsonl")))
+    return Path(found[0]) if found else None
+
+
+def agent_id(path):
+    return path.stem.removeprefix("agent-")
+
+
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+class Sessions:
+    """The sessions the harness recorded, with their state and agents. It remembers the last session of each
+    recorded process, so a session that ended still shows, `ended`."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self.known = {}  # pid -> the last session seen for it: {"id", "name", "cwd"}
+
+    def session(self, recorded, live):
+        """The session of a recorded role `{"role", "agent", "pid"}`, or `None` when none was seen for it yet."""
+        if not isinstance(recorded, dict) or recorded.get("agent") != "claude":
+            return None
+        pid = recorded.get("pid")
+        entry = live.get(pid)
+        if entry is not None:
+            state, waiting = session_state(entry)
+            seen = {"id": entry["sessionId"], "name": entry.get("name") if isinstance(entry.get("name"), str) else None,
+                    "cwd": entry.get("cwd") if isinstance(entry.get("cwd"), str) else None}
+            self.known[pid] = seen
+        elif pid in self.known:
+            seen, state, waiting = self.known[pid], "ended", None
+        else:
+            return None
+        return {**seen, "role": recorded.get("role"), "pid": pid, "state": state, "waiting": waiting,
+                "agents": self.agents(seen["id"], state)}
+
+    def agents(self, session, state):
+        path = transcript(session)
+        if path is None:
+            return []
+        folder = path.with_suffix("")
+        return self.subagents(session, folder, state == "working") + self.workflows(session, folder, state != "ended")
+
+    def subagents(self, session, folder, working):
+        known = {agent_id(path) for path in (folder / "subagents").glob("agent-*.jsonl")}
+        nodes = []
+        for path in sorted((folder / "subagents").glob("agent-*.jsonl"), key=lambda p: (mtime(p) or 0, p.name)):
+            meta = read_json(path.with_suffix(".meta.json")) or {}
+            parent = meta.get("parentAgentId")
+            age = self.clock() - (mtime(path) or 0)
+            running = working and meta.get("finished") is not True and age < ACTIVE_S
+            nodes.append({"id": agent_id(path), "kind": "subagent", "type": meta.get("agentType"),
+                          "label": meta.get("description") or meta.get("agentType") or agent_id(path),
+                          "parent": parent if parent in known else session, "state": "running" if running else "ended"})
+        return nodes
+
+    def workflows(self, session, folder, live):
+        runs = {}
+        for run in (folder / "subagents" / "workflows").glob("*/"):
+            runs.setdefault(run.name, None)
+        for record in (folder / "workflows").glob("*.json"):
+            runs[record.stem] = read_json(record)
+        nodes = []
+        for run, record in sorted(runs.items(), key=lambda item: mtime(folder / "subagents" / "workflows" / item[0]) or 0):
+            journal = read_jsonl(folder / "subagents" / "workflows" / run / "journal.jsonl")
+            name = (record or {}).get("workflowName") or next(
+                (str(item.get("phase")).removeprefix("▸ ") for item in journal
+                 if item.get("type") == "started" and item.get("phase")), None)
+            if record is not None:
+                state = (record.get("result") or {}).get("status") if isinstance(record.get("result"), dict) else None
+                state = state or record.get("status") or "done"
+            else:
+                state = "running" if live else "incomplete"
+            nodes.append({"id": f"run:{run}", "kind": "workflow", "type": None, "label": name or run,
+                          "parent": session, "state": state})
+            started = {item.get("agentId") for item in journal if item.get("type") == "started"}
+            finished = {item.get("agentId") for item in journal if item.get("type") == "result"}
+            for path in sorted((folder / "subagents" / "workflows" / run).glob("agent-*.jsonl")):
+                meta = read_json(path.with_suffix(".meta.json")) or {}
+                identifier = agent_id(path)
+                running = (state == "running" and meta.get("finished") is not True
+                           and identifier in started and identifier not in finished)
+                nodes.append({"id": identifier, "kind": "subagent", "type": meta.get("agentType"),
+                              "label": meta.get("description") or meta.get("agentType") or identifier,
+                              "parent": f"run:{run}", "state": "running" if running else "ended"})
+        return nodes
+
+    def forget(self, pids):
+        """Forgets the processes not in `pids`, so the memory does not grow."""
+        self.known = {pid: seen for pid, seen in self.known.items() if pid in pids}

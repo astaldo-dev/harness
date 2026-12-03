@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""The backend of the panel window of the Panesmith harness.
+
+Written by dev/bundle.py from harness/, src/panel; change it there. Each module below is loaded as a module of its own."""
+
+import sys
+import types
+
+SOURCES = {}
+
+SOURCES['harness.store'] = r'''"""The state of the harness: leads and their tasks, as JSON files.
+
+Everything lives under one folder, `state_dir()`:
+
+- `leads/<id>.json`: a lead, the agent session that plans with the owner.
+- `tasks/<id>/task.json`: a task, its phase and the agent session of each role
+  that runs or ran last on it (its agent and process, nothing more: the
+  harness keeps no metrics, durations or token counts).
+- `tasks/<id>/spec.md`: what the task is to do, written by the lead.
+
+A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
+(a temporary file renamed over the old one) and serialized by a lock on the
+state folder, so the windows, the agents and the owner can all use it.
+"""
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+
+PHASES = ("spec", "working", "review", "done")
+
+# What may follow each phase. `working` also goes back to `spec` when the
+# spec was wrong; `review` goes back to `working` with what to fix.
+NEXT = {
+    "spec": {"working", "done"},
+    "working": {"review", "spec", "done"},
+    "review": {"working", "done"},
+    "done": set(),
+}
+
+ROLES = ("lead", "worker", "reviewer")
+
+ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+MAX_TITLE = 200
+MAX_NOTE = 2000
+
+
+class HarnessError(Exception):
+    """A request the harness refuses, with what to do instead."""
+
+
+def state_dir() -> Path:
+    """`$HARNESS_STATE`, else `$XDG_STATE_HOME/panesmith-harness`, else `~/.local/state/panesmith-harness`."""
+    if os.environ.get("HARNESS_STATE"):
+        return Path(os.environ["HARNESS_STATE"])
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(base) / "panesmith-harness"
+
+
+def now() -> int:
+    """Milliseconds since 1970."""
+    return int(time.time() * 1000)
+
+
+def slug(text: str) -> str:
+    """A readable id from a title: lower case, words joined by dashes, at most 32 characters."""
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return "-".join(words)[:32].strip("-") or "task"
+
+
+def check_title(title: str) -> str:
+    title = " ".join(title.split())
+    if not title or len(title) > MAX_TITLE:
+        raise HarnessError(f"a title has 1 to {MAX_TITLE} characters")
+    return title
+
+
+def check_note(note: str | None) -> str | None:
+    if note is None:
+        return None
+    note = note.strip()
+    if len(note) > MAX_NOTE:
+        raise HarnessError(f"a note has at most {MAX_NOTE} characters")
+    return note or None
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError) as error:
+        raise HarnessError(f"{path} cannot be read: {error}") from error
+    if not isinstance(data, dict):
+        raise HarnessError(f"{path} is not a JSON object")
+    return data
+
+
+class Store:
+    """The leads and tasks under `root` (default `state_dir()`)."""
+
+    def __init__(self, root: Path | None = None):
+        self.root = Path(root) if root is not None else state_dir()
+
+    # -- locking -----------------------------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Holds the lock of the state while the block reads and writes."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / ".lock", "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    # -- leads -------------------------------------------------------------------------------------------------------
+
+    def lead_path(self, lead: str) -> Path:
+        if not ID.match(lead):
+            raise HarnessError(f"no lead {lead!r}: an id is lower case letters, digits and dashes")
+        return self.root / "leads" / f"{lead}.json"
+
+    def lead(self, lead: str) -> dict:
+        try:
+            return read_json(self.lead_path(lead))
+        except FileNotFoundError:
+            raise HarnessError(f"no lead {lead} (harness lead list shows them)") from None
+
+    def leads(self) -> list[dict]:
+        found = []
+        for path in sorted((self.root / "leads").glob("*.json")):
+            try:
+                found.append(read_json(path))
+            except HarnessError:
+                continue
+        return sorted(found, key=lambda lead: lead.get("created", 0))
+
+    def new_lead(self, name: str, folder: str | None = None) -> dict:
+        name = check_title(name)
+        with self.locked():
+            lead = {
+                "id": f"lead-{secrets.token_hex(3)}",
+                "name": name,
+                "dir": str(Path(folder).expanduser().resolve()) if folder else None,
+                "created": now(),
+                "layout": None,
+                "session": None,
+            }
+            write_json(self.lead_path(lead["id"]), lead)
+        return lead
+
+    # -- tasks -------------------------------------------------------------------------------------------------------
+
+    def task_dir(self, task: str) -> Path:
+        if not ID.match(task):
+            raise HarnessError(f"no task {task!r}: an id is lower case letters, digits and dashes")
+        return self.root / "tasks" / task
+
+    def task(self, task: str) -> dict:
+        try:
+            return read_json(self.task_dir(task) / "task.json")
+        except FileNotFoundError:
+            raise HarnessError(f"no task {task} (harness task list shows them)") from None
+
+    def tasks(self) -> list[dict]:
+        found = []
+        for path in sorted((self.root / "tasks").glob("*/task.json")):
+            try:
+                found.append(read_json(path))
+            except HarnessError:
+                continue
+        return sorted(found, key=lambda task: task.get("created", 0))
+
+    def new_task(self, title: str, lead: str | None = None, repo: str | None = None, base: str | None = None) -> dict:
+        title = check_title(title)
+        if lead is not None:
+            self.lead(lead)
+        if repo is not None and not Path(repo).expanduser().is_dir():
+            raise HarnessError(f"{repo} is no folder")
+        with self.locked():
+            stem = slug(title)
+            task_id = stem
+            number = 2
+            while self.task_dir(task_id).exists():
+                task_id = f"{stem}-{number}"
+                number += 1
+            task = {
+                "id": task_id,
+                "title": title,
+                "lead": lead,
+                "phase": "spec",
+                "repo": str(Path(repo).expanduser().resolve()) if repo else None,
+                "base": base,
+                "branch": None,
+                "worktree": None,
+                "note": None,
+                "needs_owner": False,
+                "created": now(),
+                "updated": now(),
+                "sessions": {},
+            }
+            write_json(self.task_dir(task_id) / "task.json", task)
+            spec = self.task_dir(task_id) / "spec.md"
+            if not spec.exists():
+                spec.write_text(f"# {title}\n\n", encoding="utf-8")
+        return task
+
+    def update_task(self, task: str, change) -> dict:
+        """Changes task `task` with `change(task)` under the lock and saves it."""
+        with self.locked():
+            record = self.task(task)
+            change(record)
+            record["updated"] = now()
+            write_json(self.task_dir(task) / "task.json", record)
+        return record
+
+    def set_phase(self, task: str, phase: str, note: str | None = None) -> dict:
+        if phase not in PHASES:
+            raise HarnessError(f"a phase is one of {', '.join(PHASES)}")
+        note = check_note(note)
+
+        def change(record: dict) -> None:
+            current = record.get("phase")
+            if phase != current and phase not in NEXT.get(current, set()):
+                allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
+                raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
+            record["phase"] = phase
+            record["note"] = note
+            record["needs_owner"] = False
+
+        return self.update_task(task, change)
+
+    def ask_owner(self, task: str, note: str) -> dict:
+        """The task waits for the owner, with what to decide."""
+        note = check_note(note)
+        if not note:
+            raise HarnessError("say what the owner is to decide")
+
+        def change(record: dict) -> None:
+            record["needs_owner"] = True
+            record["note"] = note
+
+        return self.update_task(task, change)
+
+    def set_lead_layout(self, lead: str, layout: str | None) -> dict:
+        """The Panesmith layout the lead works in, by its uid."""
+        with self.locked():
+            record = self.lead(lead)
+            record["layout"] = layout
+            write_json(self.lead_path(lead), record)
+        return record
+
+    def set_session(self, kind: str, ref: str, role: str, session: dict) -> None:
+        """The session of `role` that now runs on lead or task `ref`; it replaces the one before."""
+        if kind == "lead":
+            with self.locked():
+                record = self.lead(ref)
+                record["session"] = session
+                write_json(self.lead_path(ref), record)
+        else:
+            self.update_task(ref, lambda record: record.setdefault("sessions", {}).__setitem__(role, session))
+
+    def status(self) -> dict:
+        """Everything the windows show."""
+        return {"leads": self.leads(), "tasks": self.tasks(), "phases": list(PHASES)}
+'''
+
+SOURCES['harness.sessions'] = r'''"""The agent sessions of the harness, as the cockpit shows them: read only, from what the agent writes.
+
+`harness run` replaces itself with the agent, so the process the harness recorded for a role is the agent's. For
+Claude Code its registry, `~/.claude/sessions/<pid>.json`, gives the session of that process; the files of the
+session give its subagents and workflows:
+
+- the transcript `~/.claude/projects/<project>/<session>.jsonl`;
+- its subagents `<project>/<session>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json` (`agentType`,
+  `description`, `parentAgentId`, `finished`);
+- its workflow runs: agents in `<project>/<session>/subagents/workflows/<run>/` with a `journal.jsonl`, and the record
+  of a finished run in `<project>/<session>/workflows/<run>.json` (`status`, `workflowName`).
+
+A subagent runs while the session works, its meta has no `finished: true` and its transcript changed in the last
+`ACTIVE_S` seconds. A workflow runs while the session lives and the run has no record; its agent runs while the run
+runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
+"""
+
+import glob
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+ACTIVE_S = 120  # a subagent whose transcript did not change for longer has ended
+STATES = {"busy": "working", "working": "working", "idle": "idle", "shell": "idle"}
+
+
+def claude_dir():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+
+
+def read_json(path):
+    """The object in a JSON file, or `None` when it is missing, unreadable or no object."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_jsonl(path):
+    """The objects of a JSON Lines file; unreadable lines (a line being written) are skipped."""
+    found = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    found.append(item)
+    except OSError:
+        pass
+    return found
+
+
+def alive(pid):
+    """Process `pid` runs."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def parents():
+    """`{pid: parent pid}` of every process, from `ps` (Linux and macOS)."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.decode("ascii", "replace").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            table[int(fields[0])] = int(fields[1])
+    return table
+
+
+def under(pid, ancestor, table):
+    """`pid` is `ancestor` or runs under it."""
+    seen = set()
+    while pid and pid not in seen:
+        if pid == ancestor:
+            return True
+        seen.add(pid)
+        pid = table.get(pid)
+    return False
+
+
+def registry():
+    """Claude Code's registry of live sessions: `{pid: entry}`."""
+    found = {}
+    for path in sorted(glob.glob(str(claude_dir() / "sessions" / "*.json"))):
+        entry = read_json(path)
+        if entry and isinstance(entry.get("sessionId"), str) and type(entry.get("pid")) is int and alive(entry["pid"]):
+            found[entry["pid"]] = entry
+    return found
+
+
+def session_state(entry):
+    """`(state, waiting)` of a live session: `working`, `waiting` (for the user, e.g. a permission) or `idle`."""
+    waiting = entry.get("waitingFor")
+    if isinstance(waiting, str) and waiting:
+        return "waiting", waiting
+    return STATES.get(entry.get("status"), "idle"), None
+
+
+def transcript(session):
+    """The transcript of a session, or `None` before Claude Code wrote it."""
+    found = sorted(glob.glob(str(claude_dir() / "projects" / "*" / f"{glob.escape(session)}.jsonl")))
+    return Path(found[0]) if found else None
+
+
+def agent_id(path):
+    return path.stem.removeprefix("agent-")
+
+
+def mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+class Sessions:
+    """The sessions the harness recorded, with their state and agents. It remembers the last session of each
+    recorded process, so a session that ended still shows, `ended`."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self.known = {}  # pid -> the last session seen for it: {"id", "name", "cwd"}
+
+    def session(self, recorded, live):
+        """The session of a recorded role `{"role", "agent", "pid"}`, or `None` when none was seen for it yet."""
+        if not isinstance(recorded, dict) or recorded.get("agent") != "claude":
+            return None
+        pid = recorded.get("pid")
+        entry = live.get(pid)
+        if entry is not None:
+            state, waiting = session_state(entry)
+            seen = {"id": entry["sessionId"], "name": entry.get("name") if isinstance(entry.get("name"), str) else None,
+                    "cwd": entry.get("cwd") if isinstance(entry.get("cwd"), str) else None}
+            self.known[pid] = seen
+        elif pid in self.known:
+            seen, state, waiting = self.known[pid], "ended", None
+        else:
+            return None
+        return {**seen, "role": recorded.get("role"), "pid": pid, "state": state, "waiting": waiting,
+                "agents": self.agents(seen["id"], state)}
+
+    def agents(self, session, state):
+        path = transcript(session)
+        if path is None:
+            return []
+        folder = path.with_suffix("")
+        return self.subagents(session, folder, state == "working") + self.workflows(session, folder, state != "ended")
+
+    def subagents(self, session, folder, working):
+        known = {agent_id(path) for path in (folder / "subagents").glob("agent-*.jsonl")}
+        nodes = []
+        for path in sorted((folder / "subagents").glob("agent-*.jsonl"), key=lambda p: (mtime(p) or 0, p.name)):
+            meta = read_json(path.with_suffix(".meta.json")) or {}
+            parent = meta.get("parentAgentId")
+            age = self.clock() - (mtime(path) or 0)
+            running = working and meta.get("finished") is not True and age < ACTIVE_S
+            nodes.append({"id": agent_id(path), "kind": "subagent", "type": meta.get("agentType"),
+                          "label": meta.get("description") or meta.get("agentType") or agent_id(path),
+                          "parent": parent if parent in known else session, "state": "running" if running else "ended"})
+        return nodes
+
+    def workflows(self, session, folder, live):
+        runs = {}
+        for run in (folder / "subagents" / "workflows").glob("*/"):
+            runs.setdefault(run.name, None)
+        for record in (folder / "workflows").glob("*.json"):
+            runs[record.stem] = read_json(record)
+        nodes = []
+        for run, record in sorted(runs.items(), key=lambda item: mtime(folder / "subagents" / "workflows" / item[0]) or 0):
+            journal = read_jsonl(folder / "subagents" / "workflows" / run / "journal.jsonl")
+            name = (record or {}).get("workflowName") or next(
+                (str(item.get("phase")).removeprefix("▸ ") for item in journal
+                 if item.get("type") == "started" and item.get("phase")), None)
+            if record is not None:
+                state = (record.get("result") or {}).get("status") if isinstance(record.get("result"), dict) else None
+                state = state or record.get("status") or "done"
+            else:
+                state = "running" if live else "incomplete"
+            nodes.append({"id": f"run:{run}", "kind": "workflow", "type": None, "label": name or run,
+                          "parent": session, "state": state})
+            started = {item.get("agentId") for item in journal if item.get("type") == "started"}
+            finished = {item.get("agentId") for item in journal if item.get("type") == "result"}
+            for path in sorted((folder / "subagents" / "workflows" / run).glob("agent-*.jsonl")):
+                meta = read_json(path.with_suffix(".meta.json")) or {}
+                identifier = agent_id(path)
+                running = (state == "running" and meta.get("finished") is not True
+                           and identifier in started and identifier not in finished)
+                nodes.append({"id": identifier, "kind": "subagent", "type": meta.get("agentType"),
+                              "label": meta.get("description") or meta.get("agentType") or identifier,
+                              "parent": f"run:{run}", "state": "running" if running else "ended"})
+        return nodes
+
+    def forget(self, pids):
+        """Forgets the processes not in `pids`, so the memory does not grow."""
+        self.known = {pid: seen for pid, seen in self.known.items() if pid in pids}
+'''
+
+SOURCES['panel.main'] = r'''"""The backend of the control panel of the harness: the tasks of all leads by phase, and the actions on them.
+
+Every `TICK_S` seconds the backend asks Panesmith for the terminals; with the answer it reads the leads and tasks of
+the harness's state and the agent session of each recorded role, and sends `state` when it changed.
+
+From the window:
+- `state`: answers `state`;
+- `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
+  cockpit (`lead-cockpit`); the layout shows;
+- `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
+- `start` (`task`, `role`: `worker` or `reviewer`): runs `harness run <role> <task>` in a new terminal of the lead's
+  layout (of the window's layout for a task without a lead);
+- `show` (`task`, `role`): shows the terminal the role's session runs in.
+
+To the window: `state` (`leads`, `tasks`, `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
+
+Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
+`show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
+whose every `yield` is a request to Panesmith and whose `return` is the error or `None`.
+"""
+
+import json
+import queue
+import re
+import sys
+import threading
+import time
+
+from harness import sessions as sessions_lib
+from harness.store import HarnessError, Store
+
+TICK_S = 2.0
+TIMEOUT_S = 30.0
+MAX_MESSAGE = 1_000_000
+ROLES = ("worker", "reviewer")
+LEAD_NAME = re.compile(r"^\S.{0,23}$")
+TERMINAL = re.compile(r"[^a-z0-9-]+")
+
+
+def terminal_name(role, task):
+    """A terminal's name: lower case letters, digits and dashes."""
+    return TERMINAL.sub("-", f"{role}-{task}".lower()).strip("-")[:40]
+
+
+def lead_tiles(lead):
+    """The layout of a lead: its terminal on the left, its cockpit on the right."""
+    terminal = {"terminal": {"name": "lead", "dir": lead.get("dir"), "run": "lead", "args": {"lead": lead["id"]}}}
+    cockpit = {"window": {"app": "lead-cockpit", "params": {"lead": lead["id"]}, "title": f"{lead['name']} · cockpit"}}
+    if not lead.get("dir"):
+        del terminal["terminal"]["dir"]
+    return {"row": [{"share": 0.4, **terminal}, {"share": 0.6, **cockpit}]}
+
+
+class Panel:
+    def __init__(self, send, store=None, sessions=None, clock=time.monotonic):
+        self.send = send
+        self.store = store or Store()
+        self.sessions = sessions or sessions_lib.Sessions()
+        self.clock = clock
+        self.requests = 0
+        self.asked = None  # the id of the `terminals` request that waits for its answer
+        self.terminals = []
+        self.operation = None  # {"flow", "action", "request", "deadline"}
+        self.last = None
+
+    # -- state -------------------------------------------------------------------------------------------------------
+
+    def request(self, body):
+        self.requests += 1
+        request = str(self.requests)
+        self.send({"panesmith": {"id": request, **body}})
+        return request
+
+    def tick(self):
+        if self.asked is None:
+            self.asked = self.request({"op": "terminals"})
+        self.check_timeout()
+
+    def build(self):
+        live = sessions_lib.registry()
+        table = sessions_lib.parents()
+        shells = [(item.get("id"), item.get("shell")) for item in self.terminals if type(item.get("shell")) is int]
+
+        def terminal_of(pid):
+            return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
+
+        status = self.store.status()
+        names = {lead["id"]: lead["name"] for lead in status["leads"]}
+        pids = set()
+        tasks = []
+        for task in status["tasks"]:
+            recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
+            roles = {}
+            for role in ROLES:
+                session = self.sessions.session(recorded.get(role), live)
+                if isinstance(recorded.get(role), dict):
+                    pids.add(recorded[role].get("pid"))
+                if session is not None:
+                    roles[role] = {"state": session["state"], "waiting": session["waiting"],
+                                   "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
+            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
+                         | {"lead_name": names.get(task.get("lead")), "roles": roles})
+        self.sessions.forget(pids)
+        leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")} for lead in status["leads"]]
+        return {"type": "state", "leads": leads, "tasks": tasks, "error": None}
+
+    def send_state(self, force=False):
+        try:
+            message = self.build()
+        except HarnessError as failure:
+            message = {"type": "state", "leads": [], "tasks": [], "error": str(failure)}
+        if not force and message == self.last:
+            return
+        self.last = message
+        if len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > MAX_MESSAGE:
+            self.send({"type": "error", "error": "The tasks are too many to show."})
+            return
+        self.send(message)
+
+    # -- messages ----------------------------------------------------------------------------------------------------
+
+    def handle(self, message):
+        if isinstance(message, dict) and set(message) == {"panesmith"}:
+            self.answer(message["panesmith"])
+            return
+        kind = message.get("type") if isinstance(message, dict) else None
+        if kind == "state":
+            self.send_state(force=True)
+        elif kind == "new_lead":
+            self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
+        elif kind == "open_lead":
+            self.start_operation(kind, self.open_lead_flow(message.get("lead")))
+        elif kind == "start":
+            self.start_operation(kind, self.start_flow(message.get("task"), message.get("role")))
+        elif kind == "show":
+            self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
+        else:
+            self.send({"type": "error", "error": "invalid window message"})
+
+    def answer(self, body):
+        if not isinstance(body, dict):
+            return
+        if body.get("id") is not None and body.get("id") == self.asked:
+            self.asked = None
+            self.terminals = [item for item in body.get("terminals") or [] if isinstance(item, dict)] if body.get("ok") else []
+            self.send_state()
+            return
+        operation = self.operation
+        if operation is None or body.get("id") != operation["request"]:
+            return
+        self.advance(body)
+
+    # -- actions -----------------------------------------------------------------------------------------------------
+
+    def start_operation(self, action, flow):
+        if self.operation is not None:
+            flow.close()
+            self.send({"type": "result", "action": action, "ok": False, "error": "another action is still running"})
+            return
+        self.operation = {"flow": flow, "action": action, "request": None, "deadline": None}
+        self.advance(None)
+
+    def advance(self, response):
+        operation = self.operation
+        try:
+            body = operation["flow"].send(response)
+        except StopIteration as done:
+            error = done.value
+        except HarnessError as failure:
+            error = str(failure)
+        else:
+            operation["request"] = self.request(body)
+            operation["deadline"] = self.clock() + TIMEOUT_S
+            return
+        self.operation = None
+        self.send({"type": "result", "action": operation["action"], "ok": error is None, "error": error})
+        self.send_state(force=True)
+
+    def check_timeout(self):
+        operation = self.operation
+        if operation is not None and operation["deadline"] is not None and self.clock() >= operation["deadline"]:
+            operation["request"] = None
+            self.advance({"ok": False, "error": f"Panesmith did not answer within {TIMEOUT_S:g} s"})
+
+    @staticmethod
+    def refusal(response):
+        error = response.get("error") if isinstance(response, dict) else None
+        return error if isinstance(error, str) and error else "Panesmith refused the request"
+
+    def open_layout(self, lead):
+        opened = yield {"op": "open-layout", "name": lead["name"], "tiles": lead_tiles(lead), "show": True}
+        if not opened.get("ok"):
+            return self.refusal(opened)
+        if isinstance(opened.get("layout"), str):
+            self.store.set_lead_layout(lead["id"], opened["layout"])
+        return None
+
+    def new_lead_flow(self, name, folder):
+        if not isinstance(name, str) or not LEAD_NAME.match(name.strip()):
+            return "a lead's name has 1 to 24 characters"
+        if folder is not None and not isinstance(folder, str):
+            return "the folder is a path"
+        lead = self.store.new_lead(name.strip(), folder or None)
+        return (yield from self.open_layout(lead))
+
+    def open_lead_flow(self, lead_id):
+        if not isinstance(lead_id, str):
+            return "lead is the id of a lead"
+        lead = self.store.lead(lead_id)
+        if lead.get("layout"):
+            listing = yield {"op": "layouts"}
+            if not listing.get("ok"):
+                return self.refusal(listing)
+            if any(isinstance(item, dict) and item.get("uid") == lead["layout"] for item in listing.get("layouts") or []):
+                shown = yield {"op": "show-layout", "layout": lead["layout"]}
+                return None if shown.get("ok") else self.refusal(shown)
+        return (yield from self.open_layout(lead))
+
+    def start_flow(self, task_id, role):
+        if role not in ROLES or not isinstance(task_id, str):
+            return "start a worker or a reviewer of a task"
+        task = self.store.task(task_id)
+        run = {"op": "run", "command": role, "args": {"task": task_id}, "name": terminal_name(role, task_id)}
+        folder = task.get("worktree") or task.get("repo")
+        if folder:
+            run["dir"] = folder
+        if task.get("lead"):
+            layout = self.store.lead(task["lead"]).get("layout")
+            if layout:
+                run["layout"] = layout
+        started = yield run
+        return None if started.get("ok") else self.refusal(started)
+
+    def show_flow(self, task_id, role):
+        if role not in ROLES or not isinstance(task_id, str):
+            return "show a worker or a reviewer of a task"
+        task = next((item for item in (self.last or {}).get("tasks", []) if item.get("id") == task_id), None)
+        terminal = ((task or {}).get("roles", {}).get(role) or {}).get("terminal")
+        if terminal is None:
+            return f"the {role} of {task_id} runs in no terminal"
+        shown = yield {"op": "show", "terminal": terminal}
+        return None if shown.get("ok") else self.refusal(shown)
+
+
+def main(argv, script):
+    send_lock = threading.Lock()
+
+    def send(message):
+        data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        with send_lock:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+
+    panel = Panel(send)
+    lines = queue.Queue()
+
+    def read_stdin():
+        for raw in sys.stdin.buffer:
+            line = raw.decode("utf-8", errors="replace")
+            if line.strip():
+                lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=read_stdin, daemon=True).start()
+    next_tick = time.monotonic()
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=max(0.0, next_tick - time.monotonic()))
+            except queue.Empty:
+                line = ""
+            if line is None:
+                return 0
+            if line:
+                try:
+                    panel.handle(json.loads(line))
+                except ValueError:
+                    send({"type": "error", "error": "invalid window message"})
+            if time.monotonic() >= next_tick:
+                panel.tick()
+                next_tick = time.monotonic() + TICK_S
+    except BrokenPipeError:
+        return 0
+'''
+
+
+def load():
+    for name, source in SOURCES.items():
+        package_name, _, module_name = name.partition(".")
+        package = sys.modules.get(package_name)
+        if package is None:
+            package = types.ModuleType(package_name)
+            package.__path__ = []
+            sys.modules[package_name] = package
+        module = types.ModuleType(name)
+        module.__file__ = __file__
+        sys.modules[name] = module
+        setattr(package, module_name, module)
+        exec(compile(source, name.replace(".", "/") + ".py", "exec"), module.__dict__)
+
+
+if __name__ == "__main__":
+    load()
+    sys.exit(sys.modules['panel.main'].main(sys.argv, __file__))

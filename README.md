@@ -53,12 +53,17 @@ the roles the agents of a plugin (`harness@panesmith-harness`).
 
 ## Layout
 
+- `panesmith-harness.json`: what Panesmith installs: the apps and the layout.
+- `apps/panel`: the control panel: the tasks of all leads by phase; it starts a role in a terminal and opens a
+  lead's layout.
+- `apps/cockpit`: the cockpit of a lead: its agents graph (the lead's lane, a row per open task with the sessions of
+  its roles), Files and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
 - `bin/harness`: the command line.
 - `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
   the commands (`cli.py`).
 - `roles/`: the lead, the worker and the reviewer.
 - `docs/architecture.md`: how it fits together.
-- `tests/`: `python3 -m unittest discover -s tests`.
+- `tests/`: `python3 -m unittest discover -s tests` and `node --test tests/*.test.mjs`.
 
 ## License
 
