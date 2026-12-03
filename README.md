@@ -1,0 +1,65 @@
+# Panesmith harness
+
+The harness of [Panesmith](https://astaldo.dev): a way of working with
+coding agents in which a **lead** plans with you, **workers** do one task
+each in a worktree of its own, and a **reviewer** checks every change
+before it is done. You see all of it in Panesmith: the control panel of
+the tasks, the cockpit of each lead with its agents, files and git, and
+the terminals the agents run in.
+
+The harness runs only in Panesmith. Panesmith installs it and keeps it up
+to date in **Settings → Harness**; there you can also stop following this
+repository and make the harness your own.
+
+## Roles
+
+| Role | What it does |
+|---|---|
+| `lead` | Plans the work with you, writes a spec for each task, follows the tasks. Writes no code. |
+| `worker` | Does one task in its worktree as its spec says, then hands it to review. |
+| `reviewer` | Checks the change against the spec; sends it back or marks it done. Changes no files. |
+
+The roles in `roles/` are a starting point, not a method: each ends with
+**Make it yours**, the place for your own rules.
+
+## Tasks
+
+A task goes `spec` → `working` → `review` → `done`. A reviewer sends it back
+to `working` with what to fix; anyone may ask you a question
+(`harness task ask`), which marks the task until it moves on. The harness
+keeps no metrics: a task is its title, phase, note, branch and worktree,
+and the agent session of each role that runs on it.
+
+```
+harness lead new "Billing" --dir ~/code/billing
+harness task new "Retry failed charges" --lead <lead> --repo ~/code/billing
+harness task worktree <task>
+harness task phase <task> working
+harness run worker <task>          # what the control panel runs in a terminal
+harness status
+```
+
+## Agents
+
+The roles are plain Markdown, the same for every agent; an adapter in
+`harness/agents.py` turns them into what its agent reads and starts a role.
+Today the harness supports **Claude Code**: `harness agent install` makes
+the roles the agents of a plugin (`harness@panesmith-harness`).
+
+## Needs
+
+- Python 3 and git, on Linux or macOS.
+- Panesmith, and the agent you work with.
+
+## Layout
+
+- `bin/harness`: the command line.
+- `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
+  the commands (`cli.py`).
+- `roles/`: the lead, the worker and the reviewer.
+- `docs/architecture.md`: how it fits together.
+- `tests/`: `python3 -m unittest discover -s tests`.
+
+## License
+
+MIT, so you can fork the harness and change it.

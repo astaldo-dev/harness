@@ -1,0 +1,260 @@
+"""The state of the harness: leads and their tasks, as JSON files.
+
+Everything lives under one folder, `state_dir()`:
+
+- `leads/<id>.json`: a lead, the agent session that plans with the owner.
+- `tasks/<id>/task.json`: a task, its phase and the agent session of each role
+  that runs or ran last on it (its agent and process, nothing more: the
+  harness keeps no metrics, durations or token counts).
+- `tasks/<id>/spec.md`: what the task is to do, written by the lead.
+
+A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
+(a temporary file renamed over the old one) and serialized by a lock on the
+state folder, so the windows, the agents and the owner can all use it.
+"""
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+
+PHASES = ("spec", "working", "review", "done")
+
+# What may follow each phase. `working` also goes back to `spec` when the
+# spec was wrong; `review` goes back to `working` with what to fix.
+NEXT = {
+    "spec": {"working", "done"},
+    "working": {"review", "spec", "done"},
+    "review": {"working", "done"},
+    "done": set(),
+}
+
+ROLES = ("lead", "worker", "reviewer")
+
+ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+MAX_TITLE = 200
+MAX_NOTE = 2000
+
+
+class HarnessError(Exception):
+    """A request the harness refuses, with what to do instead."""
+
+
+def state_dir() -> Path:
+    """`$HARNESS_STATE`, else `$XDG_STATE_HOME/panesmith-harness`, else `~/.local/state/panesmith-harness`."""
+    if os.environ.get("HARNESS_STATE"):
+        return Path(os.environ["HARNESS_STATE"])
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(base) / "panesmith-harness"
+
+
+def now() -> int:
+    """Milliseconds since 1970."""
+    return int(time.time() * 1000)
+
+
+def slug(text: str) -> str:
+    """A readable id from a title: lower case, words joined by dashes, at most 32 characters."""
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return "-".join(words)[:32].strip("-") or "task"
+
+
+def check_title(title: str) -> str:
+    title = " ".join(title.split())
+    if not title or len(title) > MAX_TITLE:
+        raise HarnessError(f"a title has 1 to {MAX_TITLE} characters")
+    return title
+
+
+def check_note(note: str | None) -> str | None:
+    if note is None:
+        return None
+    note = note.strip()
+    if len(note) > MAX_NOTE:
+        raise HarnessError(f"a note has at most {MAX_NOTE} characters")
+    return note or None
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError) as error:
+        raise HarnessError(f"{path} cannot be read: {error}") from error
+    if not isinstance(data, dict):
+        raise HarnessError(f"{path} is not a JSON object")
+    return data
+
+
+class Store:
+    """The leads and tasks under `root` (default `state_dir()`)."""
+
+    def __init__(self, root: Path | None = None):
+        self.root = Path(root) if root is not None else state_dir()
+
+    # -- locking -----------------------------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Holds the lock of the state while the block reads and writes."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / ".lock", "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    # -- leads -------------------------------------------------------------------------------------------------------
+
+    def lead_path(self, lead: str) -> Path:
+        if not ID.match(lead):
+            raise HarnessError(f"no lead {lead!r}: an id is lower case letters, digits and dashes")
+        return self.root / "leads" / f"{lead}.json"
+
+    def lead(self, lead: str) -> dict:
+        try:
+            return read_json(self.lead_path(lead))
+        except FileNotFoundError:
+            raise HarnessError(f"no lead {lead} (harness lead list shows them)") from None
+
+    def leads(self) -> list[dict]:
+        found = []
+        for path in sorted((self.root / "leads").glob("*.json")):
+            try:
+                found.append(read_json(path))
+            except HarnessError:
+                continue
+        return sorted(found, key=lambda lead: lead.get("created", 0))
+
+    def new_lead(self, name: str, folder: str | None = None) -> dict:
+        name = check_title(name)
+        with self.locked():
+            lead = {
+                "id": f"lead-{secrets.token_hex(3)}",
+                "name": name,
+                "dir": str(Path(folder).expanduser().resolve()) if folder else None,
+                "created": now(),
+                "session": None,
+            }
+            write_json(self.lead_path(lead["id"]), lead)
+        return lead
+
+    # -- tasks -------------------------------------------------------------------------------------------------------
+
+    def task_dir(self, task: str) -> Path:
+        if not ID.match(task):
+            raise HarnessError(f"no task {task!r}: an id is lower case letters, digits and dashes")
+        return self.root / "tasks" / task
+
+    def task(self, task: str) -> dict:
+        try:
+            return read_json(self.task_dir(task) / "task.json")
+        except FileNotFoundError:
+            raise HarnessError(f"no task {task} (harness task list shows them)") from None
+
+    def tasks(self) -> list[dict]:
+        found = []
+        for path in sorted((self.root / "tasks").glob("*/task.json")):
+            try:
+                found.append(read_json(path))
+            except HarnessError:
+                continue
+        return sorted(found, key=lambda task: task.get("created", 0))
+
+    def new_task(self, title: str, lead: str | None = None, repo: str | None = None, base: str | None = None) -> dict:
+        title = check_title(title)
+        if lead is not None:
+            self.lead(lead)
+        if repo is not None and not Path(repo).expanduser().is_dir():
+            raise HarnessError(f"{repo} is no folder")
+        with self.locked():
+            stem = slug(title)
+            task_id = stem
+            number = 2
+            while self.task_dir(task_id).exists():
+                task_id = f"{stem}-{number}"
+                number += 1
+            task = {
+                "id": task_id,
+                "title": title,
+                "lead": lead,
+                "phase": "spec",
+                "repo": str(Path(repo).expanduser().resolve()) if repo else None,
+                "base": base,
+                "branch": None,
+                "worktree": None,
+                "note": None,
+                "needs_owner": False,
+                "created": now(),
+                "updated": now(),
+                "sessions": {},
+            }
+            write_json(self.task_dir(task_id) / "task.json", task)
+            spec = self.task_dir(task_id) / "spec.md"
+            if not spec.exists():
+                spec.write_text(f"# {title}\n\n", encoding="utf-8")
+        return task
+
+    def update_task(self, task: str, change) -> dict:
+        """Changes task `task` with `change(task)` under the lock and saves it."""
+        with self.locked():
+            record = self.task(task)
+            change(record)
+            record["updated"] = now()
+            write_json(self.task_dir(task) / "task.json", record)
+        return record
+
+    def set_phase(self, task: str, phase: str, note: str | None = None) -> dict:
+        if phase not in PHASES:
+            raise HarnessError(f"a phase is one of {', '.join(PHASES)}")
+        note = check_note(note)
+
+        def change(record: dict) -> None:
+            current = record.get("phase")
+            if phase != current and phase not in NEXT.get(current, set()):
+                allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
+                raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
+            record["phase"] = phase
+            record["note"] = note
+            record["needs_owner"] = False
+
+        return self.update_task(task, change)
+
+    def ask_owner(self, task: str, note: str) -> dict:
+        """The task waits for the owner, with what to decide."""
+        note = check_note(note)
+        if not note:
+            raise HarnessError("say what the owner is to decide")
+
+        def change(record: dict) -> None:
+            record["needs_owner"] = True
+            record["note"] = note
+
+        return self.update_task(task, change)
+
+    def set_session(self, kind: str, ref: str, role: str, session: dict) -> None:
+        """The session of `role` that now runs on lead or task `ref`; it replaces the one before."""
+        if kind == "lead":
+            with self.locked():
+                record = self.lead(ref)
+                record["session"] = session
+                write_json(self.lead_path(ref), record)
+        else:
+            self.update_task(ref, lambda record: record.setdefault("sessions", {}).__setitem__(role, session))
+
+    def status(self) -> dict:
+        """Everything the windows show."""
+        return {"leads": self.leads(), "tasks": self.tasks(), "phases": list(PHASES)}

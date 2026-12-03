@@ -1,0 +1,236 @@
+"""`harness`: the leads and tasks of the harness, and its roles in a terminal.
+
+    harness status [--json]
+    harness lead new <name> [--dir <folder>] | list [--json] | show <lead>
+    harness task new <title> [--lead <lead>] [--repo <folder>] [--base <branch>]
+    harness task list [--json] | show <task> | path <task>
+    harness task worktree <task> [--base <branch>]
+    harness task phase <task> <spec|working|review|done> [--note <text>]
+    harness task ask <task> <what the owner is to decide>
+    harness run lead <lead> | run worker <task> | run reviewer <task>
+    harness agent install | uninstall        (the roles for the agent, $HARNESS_AGENT or claude)
+    harness version
+
+`run` starts the role's agent in the current terminal, in the folder of its
+lead or task; Panesmith's control panel runs it in a terminal of its own.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from . import agents
+from .store import PHASES, HarnessError, Store
+
+HERE = Path(__file__).resolve().parent.parent
+
+
+def version() -> str:
+    try:
+        return (HERE / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+
+
+def print_json(data) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def line_of(task: dict) -> str:
+    owner = " ⚑" if task.get("needs_owner") else ""
+    lead = task.get("lead") or "-"
+    return f"{task['id']}\t{task['phase']}{owner}\t{lead}\t{task['title']}"
+
+
+def git(repo: str, *args: str) -> str:
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise HarnessError(f"git {' '.join(args)}: {done.stderr.strip() or done.stdout.strip()}")
+    return done.stdout.strip()
+
+
+def make_worktree(store: Store, task_id: str, base: str | None) -> dict:
+    """A branch `harness/<task>` from `base` (else the repository's branch) in a worktree of its own."""
+    task = store.task(task_id)
+    if task.get("worktree") and Path(task["worktree"]).is_dir():
+        return task
+    repo = task.get("repo")
+    if not repo:
+        raise HarnessError(f"task {task_id} has no repository; give it one with harness task new --repo")
+    base = base or task.get("base") or git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = f"harness/{task_id}"
+    folder = store.root / "worktrees" / task_id
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-b", branch, str(folder), base)
+
+    def change(record: dict) -> None:
+        record.update({"base": base, "branch": branch, "worktree": str(folder)})
+
+    return store.update_task(task_id, change)
+
+
+def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict]:
+    """The first message of `role` on lead or task `ref`, the folder it runs in and its environment."""
+    if role == "lead":
+        lead = store.lead(ref)
+        folder = lead.get("dir") or os.getcwd()
+        text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        return text, folder, {"HARNESS_LEAD": lead["id"]}
+    task = store.task(ref)
+    spec = store.task_dir(ref) / "spec.md"
+    folder = task.get("worktree") or task.get("repo")
+    if not folder or not Path(folder).is_dir():
+        raise HarnessError(f"task {ref} has no worktree yet: harness task worktree {ref}")
+    if role == "worker":
+        text = (
+            f"Work on task {ref}: {task['title']}. The spec is {spec}. Work in {folder}"
+            + (f" on branch {task['branch']}" if task.get("branch") else "")
+            + f". When it is done, run `harness task phase {ref} review`."
+        )
+    else:
+        change = f"git -C {folder} diff {task.get('base') or 'HEAD'}...{task.get('branch') or 'HEAD'}"
+        text = (
+            f"Review task {ref}: {task['title']}. The spec is {spec}. The change is `{change}`."
+            f" Send it back with `harness task phase {ref} working --note ...` or mark it `done`."
+        )
+        if task.get("note"):
+            text += f" Last note: {task['note']}"
+    return text, folder, {"HARNESS_TASK": ref, **({"HARNESS_LEAD": task["lead"]} if task.get("lead") else {})}
+
+
+def run_role(store: Store, role: str, ref: str) -> None:
+    """Starts `role` on `ref` in this terminal: the process becomes the agent's, so its pid is the session's."""
+    agent = agents.adapter(agents.agent_name())
+    text, folder, env = prompt_for(store, role, ref)
+    session = {"role": role, "agent": agent.name, "pid": os.getpid()}
+    if role == "lead":
+        store.set_session("lead", ref, role, session)
+    else:
+        store.set_session("task", ref, role, session)
+    os.chdir(folder)
+    os.environ.update(env)
+    line = agent.command(role, text)
+    try:
+        os.execvp(line[0], line)
+    except OSError as error:
+        raise HarnessError(f"{line[0]} cannot start: {error}") from error
+
+
+def agent_target(store: Store, agent: str) -> Path:
+    return store.root / "agents" / agent
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(prog="harness", description="The leads and tasks of the Panesmith harness.")
+    sub = top.add_subparsers(dest="command", required=True)
+
+    status = sub.add_parser("status", help="leads and tasks")
+    status.add_argument("--json", action="store_true")
+
+    lead = sub.add_parser("lead", help="leads").add_subparsers(dest="action", required=True)
+    new = lead.add_parser("new")
+    new.add_argument("name")
+    new.add_argument("--dir")
+    lead.add_parser("list").add_argument("--json", action="store_true")
+    lead.add_parser("show").add_argument("lead")
+
+    task = sub.add_parser("task", help="tasks").add_subparsers(dest="action", required=True)
+    new = task.add_parser("new")
+    new.add_argument("title")
+    new.add_argument("--lead")
+    new.add_argument("--repo")
+    new.add_argument("--base")
+    task.add_parser("list").add_argument("--json", action="store_true")
+    task.add_parser("show").add_argument("task")
+    task.add_parser("path").add_argument("task")
+    worktree = task.add_parser("worktree")
+    worktree.add_argument("task")
+    worktree.add_argument("--base")
+    phase = task.add_parser("phase")
+    phase.add_argument("task")
+    phase.add_argument("phase", choices=PHASES)
+    phase.add_argument("--note")
+    ask = task.add_parser("ask")
+    ask.add_argument("task")
+    ask.add_argument("note")
+
+    run = sub.add_parser("run", help="start a role in this terminal")
+    run.add_argument("role", choices=["lead", "worker", "reviewer"])
+    run.add_argument("ref", help="the lead, or the task")
+
+    agent = sub.add_parser("agent", help="the roles for the agent").add_subparsers(dest="action", required=True)
+    agent.add_parser("install")
+    agent.add_parser("uninstall")
+
+    sub.add_parser("version")
+    return top
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    store = Store()
+    try:
+        if args.command == "status":
+            data = store.status()
+            if args.json:
+                print_json(data)
+            else:
+                for lead in data["leads"]:
+                    print(f"{lead['id']}\t{lead['name']}")
+                for task in data["tasks"]:
+                    print(line_of(task))
+        elif args.command == "lead":
+            if args.action == "new":
+                print(store.new_lead(args.name, args.dir)["id"])
+            elif args.action == "list":
+                leads = store.leads()
+                if args.json:
+                    print_json(leads)
+                else:
+                    for lead in leads:
+                        print(f"{lead['id']}\t{lead['name']}\t{lead.get('dir') or ''}")
+            else:
+                print_json(store.lead(args.lead))
+        elif args.command == "task":
+            if args.action == "new":
+                print(store.new_task(args.title, args.lead, args.repo, args.base)["id"])
+            elif args.action == "list":
+                tasks = store.tasks()
+                if args.json:
+                    print_json(tasks)
+                else:
+                    for task in tasks:
+                        print(line_of(task))
+            elif args.action == "show":
+                print_json(store.task(args.task))
+            elif args.action == "path":
+                store.task(args.task)
+                print(store.task_dir(args.task) / "spec.md")
+            elif args.action == "worktree":
+                print(make_worktree(store, args.task, args.base)["worktree"])
+            elif args.action == "phase":
+                print(line_of(store.set_phase(args.task, args.phase, args.note)))
+            else:
+                print(line_of(store.ask_owner(args.task, args.note)))
+        elif args.command == "run":
+            run_role(store, args.role, args.ref)
+        elif args.command == "agent":
+            name = agents.agent_name()
+            adapter = agents.adapter(name)
+            target = agent_target(store, name)
+            if args.action == "install":
+                adapter.install_files(target, version())
+                agents.run_commands(adapter.install_commands(target))
+                print(f"The roles are installed for {name}.")
+            else:
+                agents.run_commands(adapter.uninstall_commands(), tolerate=("not found", "not installed"))
+                print(f"The roles are removed from {name}.")
+        else:
+            print(version())
+    except HarnessError as error:
+        print(f"harness: {error}", file=sys.stderr)
+        return 1
+    return 0

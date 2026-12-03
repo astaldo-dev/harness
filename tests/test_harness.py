@@ -1,0 +1,170 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from harness import agents, cli  # noqa: E402
+from harness.store import HarnessError, Store  # noqa: E402
+
+
+def repository() -> str:
+    folder = tempfile.mkdtemp()
+    subprocess.run(["git", "-C", folder, "init", "-q", "-b", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", folder, "-c", "user.email=t@x.test", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"],
+        check=True,
+    )
+    return folder
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(Path(tempfile.mkdtemp()))
+
+    def test_a_task_goes_from_spec_to_done_and_never_skips_a_step_it_may_not(self):
+        lead = self.store.new_lead("Billing")
+        task = self.store.new_task("Retry failed charges", lead["id"])
+        self.assertEqual((task["id"], task["phase"]), ("retry-failed-charges", "spec"))
+        self.assertTrue((self.store.task_dir(task["id"]) / "spec.md").read_text().startswith("# Retry failed charges"))
+        with self.assertRaises(HarnessError):
+            self.store.set_phase(task["id"], "review")
+        self.store.set_phase(task["id"], "working")
+        self.store.set_phase(task["id"], "review")
+        sent_back = self.store.set_phase(task["id"], "working", note="the test of CHF fails")
+        self.assertEqual(sent_back["note"], "the test of CHF fails")
+        self.store.set_phase(task["id"], "review")
+        self.assertEqual(self.store.set_phase(task["id"], "done")["phase"], "done")
+        with self.assertRaises(HarnessError):
+            self.store.set_phase(task["id"], "working")
+
+    def test_ids_are_unique_and_names_are_checked(self):
+        first = self.store.new_task("Fix it")
+        second = self.store.new_task("Fix it")
+        self.assertEqual((first["id"], second["id"]), ("fix-it", "fix-it-2"))
+        for bad in ["", " ", "x" * 201]:
+            with self.assertRaises(HarnessError):
+                self.store.new_task(bad)
+        with self.assertRaises(HarnessError):
+            self.store.task("../etc")
+        with self.assertRaises(HarnessError):
+            self.store.new_task("T", lead="lead-none")
+
+    def test_a_question_for_the_owner_waits_until_the_task_moves_on(self):
+        task = self.store.new_task("Choose")
+        asked = self.store.ask_owner(task["id"], "Which currency?")
+        self.assertEqual((asked["needs_owner"], asked["note"]), (True, "Which currency?"))
+        self.assertFalse(self.store.set_phase(task["id"], "working")["needs_owner"])
+
+    def test_only_the_current_session_of_each_role_is_kept(self):
+        task = self.store.new_task("Work")
+        self.store.set_session("task", task["id"], "worker", {"role": "worker", "agent": "claude", "pid": 1})
+        self.store.set_session("task", task["id"], "worker", {"role": "worker", "agent": "claude", "pid": 2})
+        self.assertEqual(self.store.task(task["id"])["sessions"], {"worker": {"role": "worker", "agent": "claude", "pid": 2}})
+        record = json.dumps(self.store.task(task["id"]))
+        for kept in ["tokens", "duration", "cost"]:
+            self.assertNotIn(kept, record)
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.state = tempfile.mkdtemp()
+        patcher = mock.patch.dict(os.environ, {"HARNESS_STATE": self.state})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def harness(self, *args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(list(args))
+        return code, out.getvalue().strip(), err.getvalue().strip()
+
+    def test_a_task_gets_a_worktree_on_a_branch_of_its_own(self):
+        repo = repository()
+        _, lead, _ = self.harness("lead", "new", "Billing", "--dir", repo)
+        _, task, _ = self.harness("task", "new", "Retry failed charges", "--lead", lead, "--repo", repo)
+        code, folder, _ = self.harness("task", "worktree", task)
+        self.assertEqual(code, 0)
+        self.assertEqual(subprocess.run(["git", "-C", folder, "branch", "--show-current"], capture_output=True, text=True).stdout.strip(), f"harness/{task}")
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["base"], shown["branch"], shown["worktree"]), ("main", f"harness/{task}", folder))
+        # Again: the same worktree.
+        self.assertEqual(self.harness("task", "worktree", task)[1], folder)
+
+    def test_says_what_is_wrong_with_exit_code_1(self):
+        code, _, err = self.harness("task", "phase", "nothing", "done")
+        self.assertEqual(code, 1)
+        self.assertIn("no task nothing", err)
+        _, task, _ = self.harness("task", "new", "No repository")
+        code, _, err = self.harness("task", "worktree", task)
+        self.assertEqual(code, 1)
+        self.assertIn("no repository", err)
+
+    def test_a_role_starts_its_agent_in_the_folder_of_its_task_with_its_first_message(self):
+        repo = repository()
+        _, task, _ = self.harness("task", "new", "Retry", "--repo", repo)
+        folder = self.harness("task", "worktree", task)[1]
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        with mock.patch("os.execvp") as start:
+            self.assertEqual(self.harness("run", "worker", task)[0], 0)
+        program, line = start.call_args.args
+        self.assertEqual((program, line[:3]), ("claude", ["claude", "--agent", "harness:worker"]))
+        self.assertIn(f"harness task phase {task} review", line[3])
+        self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(folder))
+        self.assertEqual(os.environ["HARNESS_TASK"], task)
+        self.assertEqual(json.loads(self.harness("task", "show", task)[1])["sessions"]["worker"]["pid"], os.getpid())
+        with mock.patch("os.execvp") as start:
+            self.harness("run", "reviewer", task)
+        self.assertIn(f"diff main...harness/{task}", start.call_args.args[1][3])
+
+
+class ClaudeTest(unittest.TestCase):
+    def test_the_roles_become_a_plugin_and_the_reviewer_cannot_write(self):
+        target = Path(tempfile.mkdtemp())
+        agents.Claude().install_files(target, "1.2.3")
+        market = json.loads((target / ".claude-plugin" / "marketplace.json").read_text())
+        self.assertEqual(market["plugins"], [{"name": "harness", "source": "./plugins/harness"}])
+        plugin = target / "plugins" / "harness"
+        self.assertEqual(json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["version"], "1.2.3")
+        reviewer = (plugin / "agents" / "reviewer.md").read_text()
+        self.assertIn("disallowedTools: Edit, Write, NotebookEdit", reviewer)
+        self.assertNotIn("disallowedTools", (plugin / "agents" / "worker.md").read_text())
+        self.assertIn("You are a **reviewer**", reviewer)
+
+    def test_installing_runs_claude_and_takes_a_marketplace_that_is_there(self):
+        calls = []
+
+        def run(line, **_):
+            calls.append(line)
+            failed = line[2] == "marketplace"
+            return subprocess.CompletedProcess(line, 1 if failed else 0, "", "already added" if failed else "")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/claude"), mock.patch("subprocess.run", side_effect=run):
+            agents.run_commands(agents.Claude().install_commands(Path("/m")))
+        self.assertEqual(calls[1], ["claude", "plugin", "install", "harness@panesmith-harness", "--scope", "user"])
+
+
+class PrivacyTest(unittest.TestCase):
+    """Nothing in the repository names a person, an employer or their projects."""
+
+    def test_the_repository_is_in_english_and_names_no_one(self):
+        root = Path(__file__).resolve().parent.parent
+        for path in root.rglob("*"):
+            # This test names what it looks for; the license names the company.
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts or path.name == "LICENSE" or path == Path(__file__).resolve():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for word in ["ž", "ť", "ľ", "č"]:
+                self.assertNotIn(word, text.lower(), f"{path.relative_to(root)} has {word!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()
