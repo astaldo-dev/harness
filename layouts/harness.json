@@ -1,9 +1,6 @@
 {
   "name": "Harness",
   "tiles": {
-    "row": [
-      { "share": 0.35, "terminal": { "name": "shell" } },
-      { "share": 0.65, "window": { "app": "harness-panel" } }
-    ]
+    "window": { "app": "harness-panel" }
   }
 }

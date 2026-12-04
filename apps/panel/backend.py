@@ -538,12 +538,12 @@ def terminal_name(role, task):
 
 
 def lead_tiles(lead):
-    """The layout of a lead: its terminal on the left, its cockpit on the right."""
+    """The layout of a lead: its terminal on the left (a bit over a third), its cockpit on the right."""
     terminal = {"terminal": {"name": "lead", "dir": lead.get("dir"), "run": "lead", "args": {"lead": lead["id"]}}}
     cockpit = {"window": {"app": "lead-cockpit", "params": {"lead": lead["id"]}, "title": f"{lead['name']} · cockpit"}}
     if not lead.get("dir"):
         del terminal["terminal"]["dir"]
-    return {"row": [{"share": 0.4, **terminal}, {"share": 0.6, **cockpit}]}
+    return {"row": [{"share": 0.36, **terminal}, {"share": 0.64, **cockpit}]}
 
 
 class Panel:
