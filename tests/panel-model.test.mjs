@@ -12,12 +12,8 @@ const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
 
-test('a task offers to start the role of its phase, or to show its terminal while it runs', () => {
-  assert.deepEqual(actionsOf({ phase: 'spec', roles: {} }), ['Start worker'])
-  assert.deepEqual(actionsOf({ phase: 'working', roles: { worker: { state: 'working', terminal: 't1' } } }), ['Show worker'])
-  assert.deepEqual(actionsOf({ phase: 'working', roles: { worker: { state: 'ended', terminal: null } } }), ['Start worker again'])
-  assert.deepEqual(actionsOf({ phase: 'review', roles: { worker: { state: 'idle', terminal: 't1' } } }), ['Start reviewer', 'Show worker'])
-  assert.deepEqual(actionsOf({ phase: 'done', roles: {} }), [])
+test('a task offers nothing to press: workers and reviewers start by themselves', () => {
+  assert.deepEqual(actionsOf({ phase: 'working', roles: { worker: { state: 'working', background: true } } }), [])
 })
 
 test('the open tasks go into their columns, a question for the owner first', () => {

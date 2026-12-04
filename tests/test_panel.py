@@ -57,19 +57,10 @@ class PanelTest(TempCase):
         self.reply(ok=True, layout="uid-2")
         self.assertEqual(self.store.lead(lead["id"])["layout"], "uid-2")
 
-    def test_a_role_starts_in_a_terminal_of_the_leads_layout(self):
-        lead = self.store.new_lead("Billing")
-        self.store.set_lead_layout(lead["id"], "uid-1")
-        task = self.store.new_task("Retry failed charges", lead["id"], str(self.base))
+    def test_the_owner_starts_no_worker_or_reviewer_from_the_panel(self):
+        task = self.store.new_task("Retry")
         self.panel.handle({"type": "start", "task": task["id"], "role": "worker"})
-        self.assertEqual(self.request() | {"id": None}, {
-            "id": None, "op": "run", "command": "worker", "args": {"task": task["id"]}, "name": f"worker-{task['id']}",
-            "dir": str(self.base), "layout": "uid-1",
-        })
-        self.reply(ok=False, error="the user did not allow it")
-        self.assertEqual(self.results()[-1]["error"], "the user did not allow it")
-        self.panel.handle({"type": "start", "task": task["id"], "role": "lead"})
-        self.assertFalse(self.results()[-1]["ok"])
+        self.assertEqual(self.sent[-1], {"type": "error", "error": "invalid window message"})
 
     def test_one_action_at_a_time_and_panesmith_that_does_not_answer(self):
         self.panel.handle({"type": "new_lead", "name": "A"})
@@ -91,4 +82,4 @@ class PanelTest(TempCase):
             state = self.panel.build()
         [shown] = state["tasks"]
         self.assertEqual((shown["lead_name"], shown["needs_owner"], shown["note"]), ("Billing", True, "Which currency?"))
-        self.assertEqual(shown["roles"], {"worker": {"state": "working", "waiting": None, "terminal": "t3"}})
+        self.assertEqual(shown["roles"], {"worker": {"state": "working", "waiting": None, "background": False, "terminal": "t3"}})

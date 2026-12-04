@@ -76,7 +76,7 @@ class StoreTest(unittest.TestCase):
 class CliTest(unittest.TestCase):
     def setUp(self):
         self.state = tempfile.mkdtemp()
-        patcher = mock.patch.dict(os.environ, {"HARNESS_STATE": self.state})
+        patcher = mock.patch.dict(os.environ, {"HARNESS_STATE": self.state, "HARNESS_NO_AUTOSTART": "1"})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -135,6 +135,60 @@ class CliTest(unittest.TestCase):
         with mock.patch("os.execvp") as start:
             self.harness("run", "reviewer", task)
         self.assertIn(f"diff main...harness/{task}", start.call_args.args[1][3])
+
+
+class BackgroundTest(unittest.TestCase):
+    """A task moved on starts its role in the background; what fails waits for the lead."""
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp()
+        patcher = mock.patch.dict(os.environ, {"HARNESS_STATE": self.state, "CLAUDE_CODE_SESSION_ID": "lead-session"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("HARNESS_NO_AUTOSTART", None)
+        self.store = Store()
+        self.repo = repository()
+        self.task = self.store.new_task("Retry failed charges", repo=self.repo)["id"]
+
+    def test_working_starts_the_worker_and_review_the_reviewer(self):
+        calls = []
+
+        real = subprocess.run
+
+        def run(line, **kwargs):
+            if line[0] == "git":
+                return real(line, **kwargs)
+            calls.append((line, kwargs))
+            return subprocess.CompletedProcess(line, 0, "backgrounded · 1a2b3c4d · worker\n", "")
+
+        with mock.patch("subprocess.run", side_effect=run):
+            cli.move(self.store, self.task, "working", None)
+            line, kwargs = calls[-1]
+            self.assertEqual(line[:6], ["claude", "--bg", "--name", f"worker-{self.task}", "--agent", "harness:worker"])
+            self.assertIn("--permission-mode", line)
+            task = self.store.task(self.task)
+            self.assertEqual(kwargs["cwd"], task["worktree"])
+            self.assertNotIn("CLAUDE_CODE_SESSION_ID", kwargs["env"], "a session started from the lead's is its own")
+            self.assertEqual(kwargs["env"]["HARNESS_TASK"], self.task)
+            self.assertEqual(task["sessions"]["worker"], {"role": "worker", "agent": "claude", "session": "1a2b3c4d", "background": True})
+            cli.move(self.store, self.task, "review", None)
+        self.assertEqual(calls[-1][0][5], "harness:reviewer")
+        self.assertEqual(self.store.task(self.task)["phase"], "review")
+
+    def test_a_role_that_does_not_start_waits_for_the_lead(self):
+        real = subprocess.run
+
+        def run(line, **kwargs):
+            if line[0] == "git":
+                return real(line, **kwargs)
+            return subprocess.CompletedProcess(line, 1, "", "not logged in")
+
+        with mock.patch("subprocess.run", side_effect=run):
+            with self.assertRaises(HarnessError):
+                cli.move(self.store, self.task, "working", None)
+        task = self.store.task(self.task)
+        self.assertEqual((task["phase"], task["needs_owner"]), ("working", True))
+        self.assertIn("not logged in", task["note"])
 
 
 class ClaudeTest(unittest.TestCase):

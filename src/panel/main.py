@@ -8,8 +8,8 @@ From the window:
 - `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
   cockpit (`lead-cockpit`); the layout shows;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
-- `start` (`task`, `role`: `worker` or `reviewer`): runs `harness run <role> <task>` in a new terminal of the lead's
-  layout (of the window's layout for a task without a lead);
+- the workers and reviewers work in the background and start by themselves when their task moves on
+  (`harness.background`): the owner talks only to the lead;
 - `show` (`task`, `role`): shows the terminal the role's session runs in.
 
 To the window: `state` (`leads`, `tasks`, `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
@@ -97,6 +97,7 @@ class Panel:
                     pids.add(recorded[role].get("pid"))
                 if session is not None:
                     roles[role] = {"state": session["state"], "waiting": session["waiting"],
+                                   "background": session.get("background") is True,
                                    "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
                          | {"lead_name": names.get(task.get("lead")), "roles": roles})
@@ -130,8 +131,6 @@ class Panel:
             self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
         elif kind == "open_lead":
             self.start_operation(kind, self.open_lead_flow(message.get("lead")))
-        elif kind == "start":
-            self.start_operation(kind, self.start_flow(message.get("task"), message.get("role")))
         elif kind == "show":
             self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
         else:
@@ -215,21 +214,6 @@ class Panel:
                 shown = yield {"op": "show-layout", "layout": lead["layout"]}
                 return None if shown.get("ok") else self.refusal(shown)
         return (yield from self.open_layout(lead))
-
-    def start_flow(self, task_id, role):
-        if role not in ROLES or not isinstance(task_id, str):
-            return "start a worker or a reviewer of a task"
-        task = self.store.task(task_id)
-        run = {"op": "run", "command": role, "args": {"task": task_id}, "name": terminal_name(role, task_id)}
-        folder = task.get("worktree") or task.get("repo")
-        if folder:
-            run["dir"] = folder
-        if task.get("lead"):
-            layout = self.store.lead(task["lead"]).get("layout")
-            if layout:
-                run["layout"] = layout
-        started = yield run
-        return None if started.get("ok") else self.refusal(started)
 
     def show_flow(self, task_id, role):
         if role not in ROLES or not isinstance(task_id, str):

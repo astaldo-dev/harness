@@ -13,6 +13,7 @@ of Panesmith, where the owner sees and talks to it.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -111,6 +112,24 @@ class Claude:
             [self.program, "plugin", "uninstall", f"{CLAUDE_PLUGIN}@{CLAUDE_MARKETPLACE}"],
             [self.program, "plugin", "marketplace", "remove", CLAUDE_MARKETPLACE],
         ]
+
+    # `claude --bg` says `backgrounded · <short id> · <name>`.
+    BACKGROUNDED = re.compile(r"backgrounded\W+([0-9a-f]{8})\b")
+
+    def background(self, role: str, prompt: str, name: str) -> list[str]:
+        """Starts role `role` as a background session named `name` that works on its own: the owner attaches to it
+        (`attach`) when they want to see or talk to it."""
+        return [self.program, "--bg", "--name", name, "--agent", f"{CLAUDE_PLUGIN}:{role}",
+                "--permission-mode", "auto", prompt]
+
+    def started(self, output: str) -> str | None:
+        """The short id of the background session `background` started, from what it printed."""
+        found = self.BACKGROUNDED.search(output)
+        return found.group(1) if found else None
+
+    def attach(self, session: str) -> list[str]:
+        """Shows background session `session` in this terminal."""
+        return [self.program, "attach", session]
 
     def command(self, role: str, prompt: str | None) -> list[str]:
         """Starts role `role` as the main session, with `prompt` as the first message."""

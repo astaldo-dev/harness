@@ -400,6 +400,12 @@ def transcript(session):
     return Path(found[0]) if found else None
 
 
+def transcript_of(short):
+    """The transcript of the session whose id starts with `short`."""
+    found = sorted(glob.glob(str(claude_dir() / "projects" / "*" / f"{glob.escape(short)}*.jsonl")))
+    return Path(found[0]) if found else None
+
+
 def agent_id(path):
     return path.stem.removeprefix("agent-")
 
@@ -419,10 +425,33 @@ class Sessions:
         self.clock = clock
         self.known = {}  # pid -> the last session seen for it: {"id", "name", "cwd"}
 
+    def background(self, recorded, live):
+        """A background session `{"role", "agent", "session": short id}`: live while the registry has it, else
+        working while its transcript changes, else ended."""
+        short = recorded.get("session")
+        if not isinstance(short, str) or not short:
+            return None
+        entry = next((e for e in live.values() if e["sessionId"].startswith(short)), None)
+        path = transcript_of(short)
+        if entry is not None:
+            state, waiting = session_state(entry)
+            session_id = entry["sessionId"]
+        else:
+            session_id = path.stem if path is not None else short
+            changed = mtime(path) if path is not None else None
+            state = "working" if changed is not None and self.clock() - changed < ACTIVE_S else "ended"
+            waiting = None
+        return {"id": session_id, "name": None, "cwd": None, "role": recorded.get("role"), "pid": None,
+                "short": short, "background": True, "state": state, "waiting": waiting,
+                "agents": self.agents(session_id, state)}
+
     def session(self, recorded, live):
-        """The session of a recorded role `{"role", "agent", "pid"}`, or `None` when none was seen for it yet."""
+        """The session of a recorded role: `{"role", "agent", "pid"}` in a terminal, or `{"role", "agent",
+        "session"}` in the background; `None` when none was seen for it yet."""
         if not isinstance(recorded, dict) or recorded.get("agent") != "claude":
             return None
+        if recorded.get("background"):
+            return self.background(recorded, live)
         pid = recorded.get("pid")
         entry = live.get(pid)
         if entry is not None:
@@ -3127,7 +3156,8 @@ The window's params name the lead (`{"lead": "<lead id>"}`, in `PANESMITH_PARAMS
 asks Panesmith for the terminals (`{"panesmith": {"id", "op": "terminals"}}`); with the answer it reads the lead and
 its open tasks from the harness's state, the agent session of each recorded role (`harness.sessions`) and which
 terminal each session runs in. The window gets `state` when it changed; Files gets the lead's folder and the
-worktrees of its open tasks as roots, and the roots of Files are the tabs of Git.
+folder of each open task (with its `spec.md`, from the moment the lead makes it) and its worktree as roots, and the
+roots of Files are the tabs of Git.
 
 From the window: `state` (answers `state`), the messages of Files (`files.MESSAGE_TYPES`) and of Git
 (`git.MESSAGE_TYPES`); another `type` is an `error`. To the window: `state` (`lead`, `session`, `tasks`, `error`),
@@ -3237,7 +3267,7 @@ class Cockpit:
                 if session is not None:
                     found.append(session)
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "branch", "worktree")}
-                         | {"sessions": found})
+                         | {"folder": str(self.store.task_dir(task["id"])), "sessions": found})
         self.sessions.forget(pids)
         return {"lead": {key: lead.get(key) for key in ("id", "name", "dir")}, "session": lead_session,
                 "tasks": tasks, "error": None}
@@ -3253,8 +3283,10 @@ class Cockpit:
         with self.lock:
             self.current = current
         lead = current.get("lead") or {}
+        # The lead's folder, then each open task's: its folder with spec.md from the start, its worktree once it has one.
         roots = [lead["dir"]] if lead.get("dir") else []
-        roots += [task["worktree"] for task in current.get("tasks", []) if task.get("worktree")]
+        for task in current.get("tasks", []):
+            roots += [path for path in (task.get("folder"), task.get("worktree")) if path]
         self.files.post(("sessions", roots))
         self.send_state()
 

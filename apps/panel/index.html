@@ -186,21 +186,10 @@ header .spacer { flex: 1; }
 const COLUMNS = [['spec', 'Spec'], ['working', 'Working'], ['review', 'Review']]
 const STATE_LABELS = { working: 'working', idle: 'waiting for input', waiting: 'waiting for permission', ended: 'ended' }
 
-// What a task's card offers: show a role's terminal, or start it.
-function actionsOf(task) {
-  const roles = task.roles || {}
-  const running = (role) => roles[role] && roles[role].state !== 'ended'
-  const actions = []
-  const offer = (role) => {
-    if (running(role) && roles[role].terminal) actions.push({ kind: 'show', role, label: `Show ${role}` })
-    else if (!running(role)) actions.push({ kind: 'start', role, label: roles[role] ? `Start ${role} again` : `Start ${role}` })
-  }
-  if (task.phase === 'spec' || task.phase === 'working') offer('worker')
-  if (task.phase === 'review') {
-    offer('reviewer')
-    if (running('worker') && roles.worker.terminal) actions.push({ kind: 'show', role: 'worker', label: 'Show worker' })
-  }
-  return actions
+// A task's card offers nothing to press: the owner talks to the lead, the workers and reviewers work in the
+// background and start by themselves when the task moves on.
+function actionsOf() {
+  return []
 }
 
 // The open tasks by column, a task for the owner first; the done ones apart.

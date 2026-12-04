@@ -3110,6 +3110,10 @@ const filesPart = (() => {
       send({ type: 'roots' })
       renderTree()
     },
+    // A file of a root as the user opens it: a new task's spec.
+    show(root, path) {
+      openFile(root, path)
+    },
   }
 })()
 </script>
@@ -4713,6 +4717,10 @@ const gitPart = (() => {
       send({ type: 'git_tabs' })
       renderAll()
     },
+    // Files shows, Git folds beside it: a new task's spec to read.
+    showFiles() {
+      setSplit(splitRatio, 'files')
+    },
   }
 })()
 </script>
@@ -4751,6 +4759,20 @@ function renderHeader(graph) {
   $('h-open').textContent = `${graph.totals.tasks} open`
 }
 
+// The tasks seen so far: a task the lead just made shows its spec in Files.
+let knownTasks = null
+
+function showNewSpecs(state) {
+  const tasks = Array.isArray(state.tasks) ? state.tasks.filter((t) => t && t.id != null) : []
+  const fresh = knownTasks === null ? [] : tasks.filter((t) => !knownTasks.has(t.id) && t.folder)
+  knownTasks = new Set(tasks.map((t) => t.id))
+  const task = fresh[fresh.length - 1]
+  if (!task) return
+  if ($('split').dataset.mode === 'graph') $('split').dataset.mode = 'split'
+  gitPart.showFiles()
+  filesPart.show(`session:${task.folder}`, 'spec.md')
+}
+
 function render() {
   if (!current) return
   const graph = harnessGraph(current)
@@ -4765,6 +4787,7 @@ function onMessage(message) {
     if (message.error) showError(message.error)
     else $('error').hidden = true
     render()
+    showNewSpecs(message)
   } else if (message.type === 'error') {
     showError(message.error)
   } else if (typeof message.type === 'string' && message.type.startsWith('git_')) {

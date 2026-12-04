@@ -64,9 +64,11 @@ class CockpitTest(TempCase):
         (self.claude / "sessions" / f"{me}.json").unlink()
         state = cockpit.build(terminals)
         self.assertEqual((state["tasks"][0]["sessions"][0]["state"], state["tasks"][0]["sessions"][0]["terminal"]), ("ended", None))
-        # Files gets the lead's folder.
+        # Files gets the lead's folder and the open task's folder with its spec, from the start.
         cockpit.update(terminals)
-        self.assertEqual(files.posted[-1], ("sessions", [str(self.base)]))
+        folder = str(self.store.task_dir(open_task["id"]))
+        self.assertEqual(files.posted[-1], ("sessions", [str(self.base), folder]))
+        self.assertEqual(state["tasks"][0]["folder"], folder)
 
     def test_a_window_without_a_lead_or_with_an_unknown_one_says_so(self):
         cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), None, store=self.store)

@@ -6,13 +6,16 @@
     harness task list [--json] | show <task> | path <task>
     harness task worktree <task> [--base <branch>]
     harness task phase <task> <spec|working|review|done> [--note <text>]
+                                  (working starts its worker, review its reviewer, in the background)
     harness task ask <task> <what the owner is to decide>
+    harness attach <task> [worker|reviewer]   (a background session in this terminal)
     harness run lead <lead> | run worker <task> | run reviewer <task>
     harness agent install | uninstall        (the roles for the agent, $HARNESS_AGENT or claude)
     harness version
 
 `run` starts the role's agent in the current terminal, in the folder of its
-lead or task; Panesmith's control panel runs it in a terminal of its own.
+lead or task: the lead runs so in its terminal of Panesmith. Workers and
+reviewers start in the background when their task moves on.
 """
 
 import argparse
@@ -22,7 +25,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import agents
+from . import agents, background
 from .store import PHASES, HarnessError, Store
 
 HERE = Path(__file__).resolve().parent.parent
@@ -90,6 +93,8 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
             + (f" on branch {task['branch']}" if task.get("branch") else "")
             + f". When it is done, run `harness task phase {ref} review`."
         )
+        if task.get("note"):
+            text += f" The reviewer sent it back: {task['note']}"
     else:
         change = f"git -C {folder} diff {task.get('base') or 'HEAD'}...{task.get('branch') or 'HEAD'}"
         text = (
@@ -99,6 +104,34 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
         if task.get("note"):
             text += f" Last note: {task['note']}"
     return text, folder, {"HARNESS_TASK": ref, **({"HARNESS_LEAD": task["lead"]} if task.get("lead") else {})}
+
+
+def move(store: Store, task_id: str, phase: str, note: str | None) -> dict:
+    """Moves the task to `phase`; `working` starts its worker in the background (in its worktree, made first when it
+    has a repository) and `review` its reviewer (`harness.background`)."""
+    if phase == "working":
+        task = store.task(task_id)
+        if task.get("repo") and not task.get("worktree"):
+            make_worktree(store, task_id, None)
+    record = store.set_phase(task_id, phase, note)
+    roles = {"working": "worker", "review": "reviewer"}
+    if phase in roles and background.enabled():
+        background.start(store, roles[phase], task_id, prompt_for)
+    return store.task(task_id)
+
+
+def attach(store: Store, task_id: str, role: str | None) -> None:
+    """Shows the background session of the task's `role` (else of the role of its phase) in this terminal."""
+    task = store.task(task_id)
+    role = role or ("reviewer" if task.get("phase") == "review" else "worker")
+    session = (task.get("sessions") or {}).get(role) or {}
+    if not session.get("session"):
+        raise HarnessError(f"task {task_id} has no {role} in the background")
+    line = agents.adapter(session.get("agent") or agents.agent_name()).attach(session["session"])
+    try:
+        os.execvp(line[0], line)
+    except OSError as error:
+        raise HarnessError(f"{line[0]} cannot start: {error}") from error
 
 
 def run_role(store: Store, role: str, ref: str) -> None:
@@ -164,6 +197,10 @@ def parser() -> argparse.ArgumentParser:
     ask.add_argument("task")
     ask.add_argument("note")
 
+    attach_parser = sub.add_parser("attach", help="show a task's background session in this terminal")
+    attach_parser.add_argument("task")
+    attach_parser.add_argument("role", nargs="?", choices=["worker", "reviewer"])
+
     run = sub.add_parser("run", help="start a role in this terminal")
     run.add_argument("role", choices=["lead", "worker", "reviewer"])
     run.add_argument("ref", help="the lead, or the task")
@@ -219,11 +256,13 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "worktree":
                 print(make_worktree(store, args.task, args.base)["worktree"])
             elif args.action == "phase":
-                print(line_of(store.set_phase(args.task, args.phase, args.note)))
+                print(line_of(move(store, args.task, args.phase, args.note)))
             else:
                 print(line_of(store.ask_owner(args.task, args.note)))
         elif args.command == "run":
             run_role(store, args.role, args.ref)
+        elif args.command == "attach":
+            attach(store, args.task, args.role)
         elif args.command == "agent":
             name = agents.agent_name()
             adapter = agents.adapter(name)
