@@ -24,6 +24,11 @@ The roles in `roles/` are a starting point, not a method: each ends with
 
 ## Tasks
 
+You talk only to the lead. It writes a spec for each task with you; when you
+agree, it moves the task to `working`, and the worker starts by itself in the
+background, in a worktree of its own. When the worker is done, the reviewer
+starts by itself too. `harness attach <task>` shows one of them in a terminal.
+
 A task goes `spec` → `working` → `review` → `done`. A reviewer sends it back
 to `working` with what to fix; anyone may ask you a question
 (`harness task ask`), which marks the task until it moves on. The harness
@@ -33,9 +38,8 @@ and the agent session of each role that runs on it.
 ```
 harness lead new "Billing" --dir ~/code/billing
 harness task new "Retry failed charges" --lead <lead> --repo ~/code/billing
-harness task worktree <task>
-harness task phase <task> working
-harness run worker <task>          # what the control panel runs in a terminal
+harness task phase <task> working  # its worker starts in the background
+harness attach <task>              # its worker's session in this terminal
 harness status
 ```
 
@@ -54,10 +58,9 @@ the roles the agents of a plugin (`harness@panesmith-harness`).
 ## Layout
 
 - `panesmith-harness.json`: what Panesmith installs: the apps and the layout.
-- `apps/panel`: the control panel: the tasks of all leads by phase; it starts a role in a terminal and opens a
-  lead's layout.
-- `apps/cockpit`: the cockpit of a lead: its agents graph (the lead's lane, a row per open task with the sessions of
-  its roles), Files and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
+- `apps/panel`: the control panel: the tasks of all leads by phase; it opens a lead's layout.
+- `apps/cockpit`: the cockpit of a lead: its agents graph (the lead's lane, then a tile per open task with the sessions
+  of its roles under it), Files (with each task's folder and its spec from the start) and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
 - `bin/harness`: the command line.
 - `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
   the commands (`cli.py`).

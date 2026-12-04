@@ -7,8 +7,8 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/cockpit/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { harnessGraph, blockLayout }`, model)
-const { harnessGraph: graphOf, blockLayout } = model.api
+vm.runInContext(`${source}\nthis.api = { harnessGraph, blockLayout, nodeLines, nodeBox }`, model)
+const { harnessGraph: graphOf, blockLayout, nodeLines, nodeBox } = model.api
 // Values of the vm context have its prototypes: through JSON they compare as plain values here.
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const harnessGraph = (state) => plain(graphOf(state))
@@ -47,8 +47,9 @@ test('every open task is a row with the sessions of its roles and their running 
   assert.deepEqual(graph.blocks.map((b) => b.id), ['task:retry', 'task:audit'])
   const [retry, audit] = graph.blocks
   assert.deepEqual(retry.nodes.map((n) => [n.kind, n.label, n.state]), [
-    ['task', 'Title of retry', 'running'], ['session', 'worker', 'running'], ['subagent', 'tests', 'running'],
+    ['task', 'Title of retry', 'running'], ['session', 'Title of retry', 'running'], ['subagent', 'tests', 'running'],
   ])
+  assert.equal(retry.nodes[1].role, 'worker', 'a worker says its role and its task')
   assert.equal(retry.nodes[1].finished, 1)
   assert.deepEqual(retry.edges.map((e) => [e.from, e.to]), [['t:retry', 's:W'], ['s:W', 'a:W:a']])
   assert.deepEqual(audit.nodes.map((n) => [n.kind, n.stateLabel, n.state]), [['task', 'spec', 'ended']])
@@ -82,4 +83,29 @@ test('the layout stacks the blocks and wraps the clusters at the width', () => {
   assert.ok(new Set(agents.map((a) => y(narrow, `a:L:${a.id}`))).size > 1)
   assert.ok(y(wide, 't:t') > y(wide, 's:L'))
   assert.ok(y(narrow, 't:t') > Math.max(...agents.map((a) => y(narrow, `a:L:${a.id}`))))
+})
+
+test('a task is a tile of rows, as in the harness: its title, its phase and branch, its note', () => {
+  const graph = harnessGraph({ lead, session: null, tasks: [task('pick', 'working', [], { needs_owner: true, note: 'Which currency?', branch: 'harness/pick' })] })
+  const tile = graphOf({ lead, session: null, tasks: [task('pick', 'working', [], { needs_owner: true, note: 'Which currency?', branch: 'harness/pick' })] }).nodes[0]
+  assert.deepEqual(plain(nodeLines(tile).rows.map((r) => r.text)), ['Title of pick', 'working · ⚑ · harness/pick', 'Which currency?'])
+  const box = plain(nodeBox(tile, (text) => text.length * 6))
+  assert.equal(box.l, box.r)
+  assert.ok(box.l * 2 >= 140, 'a tile is at least its least width')
+  assert.equal(graph.nodes[0].kind, 'task')
+})
+
+test('the tasks stand side by side, each its tile on top and the sessions of its roles below it', () => {
+  const graph = graphOf({ lead, session: null, tasks: [
+    task('a', 'working', [session('W', 'worker', 'working')]), task('b', 'spec'), task('c', 'spec'),
+  ] })
+  const wide = blockLayout(graph, measure, 5000)
+  const at = (layout, id) => layout.nodes.get(id)
+  assert.equal(new Set(['t:a', 't:b', 't:c'].map((id) => at(wide, id).y)).size, 1, 'one row of tiles')
+  assert.ok(at(wide, 't:b').x > at(wide, 't:a').x)
+  const tile = at(wide, 't:a')
+  assert.ok(at(wide, 's:W').x > tile.x - tile.box.l && at(wide, 's:W').x < tile.x + tile.box.r, 'the worker under its tile')
+  assert.ok(at(wide, 's:W').y > at(wide, 't:a').y)
+  const narrow = blockLayout(graph, measure, 200)
+  assert.ok(at(narrow, 't:b').y > at(narrow, 't:a').y, 'the columns wrap at the width')
 })

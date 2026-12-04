@@ -51,6 +51,15 @@ class Roots(FilesCase):
         again.handle({"type": "roots"})
         self.assertEqual([r["id"] for r in self.sent("roots")[-1]["roots"]], [f"added:{other}"])
 
+    def test_two_roots_of_one_name_say_their_parent_folder(self):
+        task, worktree = self.base / "tasks" / "retry", self.base / "worktrees" / "retry"
+        task.mkdir(parents=True)
+        worktree.mkdir(parents=True)
+        files = self.make()
+        files.set_sessions([str(self.work), str(task), str(worktree)])
+        labels = [r["label"] for r in self.sent("roots")[-1]["roots"]]
+        self.assertEqual(labels, [self.work.name, "retry · tasks", "retry · worktrees"])
+
     def test_a_relative_path_or_one_outside_the_root_is_refused(self):
         files = self.make()
         files.set_sessions([str(self.work)])

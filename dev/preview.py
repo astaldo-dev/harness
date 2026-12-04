@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shows an app of the harness in a browser, without Panesmith, while you
-work on it: python3 dev/preview.py [app] [--folder DIR] [--terminals JSON] [--port N]
+work on it: python3 dev/preview.py [app] [--folder DIR] [--terminals JSON] [--params JSON] [--port N]
 
 It serves the app's document at http://127.0.0.1:8765 with a stand-in for
 `window.panesmith`: its backend runs here, in a temporary folder as its
@@ -33,7 +33,7 @@ SHIM = """<script>
   events.onmessage = (e) => { const m = JSON.parse(e.data); messages.forEach((f) => f(m)); };
   events.addEventListener("exit", (e) => exits.forEach((f) => f(JSON.parse(e.data))));
   window.panesmith = Object.freeze({
-    params: null,
+    params: __PARAMS__,
     memory: { load: () => post("/memory/load", null), save: (text) => post("/memory/save", String(text)) },
     pickFolder: () => post("/folder", null),
     terminals: { list: () => post("/terminals", null), show: () => Promise.resolve() },
@@ -55,6 +55,7 @@ def main():
     parser.add_argument("--terminals", default="[]")
     parser.add_argument("--memory", default=None, help="the saved memory to start with")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--params", default="null", help="the window's params, JSON, e.g. '{\"lead\": \"<lead id>\"}'")
     args = parser.parse_args()
     app_dir = os.path.join(ROOT, "apps", args.app)
     with open(os.path.join(app_dir, "panesmith-app.json")) as f:
@@ -67,7 +68,8 @@ def main():
     if manifest.get("backend"):
         folder = tempfile.mkdtemp(prefix="harness-preview-")
         backend = subprocess.Popen([sys.executable, os.path.join(app_dir, manifest["backend"])], cwd=folder,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+                                   env={**os.environ, "PANESMITH_PARAMS": args.params})
 
         def pump():
             for line in backend.stdout:
@@ -110,7 +112,8 @@ def main():
                     html = f.read()
                 at = html.find("<script")
                 at = at if at >= 0 else html.find("</head>")
-                self.reply((html[:at] + SHIM + html[at:]).encode(), "text/html; charset=utf-8")
+                shim = SHIM.replace("__PARAMS__", json.dumps(json.loads(args.params)))
+                self.reply((html[:at] + shim + html[at:]).encode(), "text/html; charset=utf-8")
             elif self.path == "/events":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

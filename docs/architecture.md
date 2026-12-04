@@ -47,17 +47,25 @@ The agent is `$HARNESS_AGENT`, else `claude`. An adapter
 - `install_files(target, version)`: the roles in the agent's format;
 - `install_commands(target)` and `uninstall_commands()`: what registers
   them with the agent;
-- `command(role, prompt)`: the command line that starts a role.
+- `command(role, prompt)`: the command line that starts a role in a
+  terminal (the lead);
+- `background(role, prompt, name)`, `started(output)` and `attach(session)`:
+  a role in the agent's background sessions (workers and reviewers).
 
 **Claude Code:** the roles become the agents `lead`, `worker` and
 `reviewer` of the plugin `harness` in the local marketplace
 `panesmith-harness`; a role with `writes: no` gets
 `disallowedTools: Edit, Write, NotebookEdit`. A role starts as
-`claude --agent harness:<role> "<first message>"`.
+`claude --agent harness:<role> "<first message>"`; a worker or reviewer as
+`claude --bg --name <role>-<task> --agent harness:<role> --permission-mode auto
+"<first message>"`, which `harness task phase` runs when the task moves to
+`working` or `review` (`harness/background.py`). What keeps one from
+starting becomes a question on the task for the lead.
 
 ## In Panesmith
 
 Panesmith downloads the harness, installs its apps and layouts and puts
 `bin/` on the `PATH` of its terminals. The control panel shows the tasks
-by phase and starts a role with `harness run` in a terminal of the
-lead's layout; the cockpit of a lead shows its agents, files and git.
+by phase and opens a lead's layout: its terminal, where the owner talks to
+the lead (`harness run lead`), and its cockpit: its agents, files and git.
+A new task's folder is in Files at once and its `spec.md` opens there.

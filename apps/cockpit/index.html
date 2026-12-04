@@ -792,7 +792,7 @@ function harnessGraph(state) {
       count(session, agents)
       const top = children.get(session.id) || []
       const runningTop = top.filter((a) => a.state === 'running')
-      const node = sessionNode(session, session.role || 'agent', block, top.length - runningTop.length)
+      const node = sessionNode(session, task.title || task.id, block, top.length - runningTop.length)
       const members = session.state === 'ended' ? [] : runningTop.map((a) => agentNode(block, session, a, a.kind === 'workflow' ? 'arc' : 'detail'))
       block.nodes.push(node, ...members)
       block.edges.push({ from: block.root, to: node.id, type: 'launch' }, ...members.map((m) => ({ from: node.id, to: m.id, type: 'child' })))
@@ -833,8 +833,14 @@ function nodeLines(n) {
   if (n.kind === 'group') {
     lines.below.push(line(n.label, FONTS.small, 'muted'))
   } else if (n.kind === 'task') {
-    lines.above.push(line(n.stateLabel, FONTS.mono, 'tone'), line(shorten(n.label, 40), FONTS.title, 'text'))
-    if (n.note) lines.below.push(line(shorten(n.note, 48), FONTS.small, n.needsOwner ? 'blocked' : 'muted'))
+    // A tile, as in the harness: its title, `<phase> · <branch>`, and the note (what waits for the lead).
+    lines.rows = [line(shorten(n.label, 34), FONTS.label, 'text'),
+      line(n.branch ? `${n.stateLabel} · ${shorten(n.branch, 34)}` : n.stateLabel, FONTS.mono, 'tone')]
+    if (n.note) lines.rows.push(line(shorten(n.note, 40), FONTS.tiny, n.needsOwner ? 'blocked' : 'muted'))
+  } else if (n.kind === 'session' && n.role && n.role !== 'lead') {
+    // A worker or reviewer under its task's tile says what it does: its task, then its role and state, to its right.
+    lines.right.push(line(shorten(n.label, 34), FONTS.label, 'text'), line(`${n.role} · ${n.stateLabel}`, FONTS.tiny, 'tone'))
+    if (n.finished) lines.right.push(line(`+${n.finished} finished`, FONTS.tiny, 'muted'))
   } else if (n.kind === 'session') {
     lines.above.push(line(n.stateLabel, FONTS.mono, 'tone'), line(shorten(n.label, 40), FONTS.title, 'text'))
     if (n.finished) lines.below.push(line(`+${n.finished} finished`, FONTS.tiny, 'muted'))
@@ -848,6 +854,18 @@ function nodeLines(n) {
   return lines
 }
 
+const TILE = { MIN_W: 140, PAD_X: 9, PAD_Y: 7, RADIUS: 8, GAP: 16 }
+
+// The size of a task's tile: its widest row and its rows with their padding.
+function tileSize(n, measure) {
+  const rows = nodeLines(n).rows || []
+  const flag = n.needsOwner ? measure(' ⚑', fontCss(FONTS.label)) : 0
+  const widths = rows.map((l, i) => measure(l.text, fontCss(l.font)) + (i === 0 ? flag : 0))
+  const w = Math.max(TILE.MIN_W, Math.max(0, ...widths) + 2 * TILE.PAD_X)
+  const h = rows.reduce((sum, l) => sum + l.font.size + 3, 0) + (rows.length - 1) * LANE.LINE_GAP + 2 * TILE.PAD_Y
+  return { w, h }
+}
+
 // The radius of a node's drawing: a session with its ring, a task a rounded square, a workflow a diamond.
 function visualRadius(n) {
   if (n.kind === 'session') return n.r + 8
@@ -858,6 +876,10 @@ function visualRadius(n) {
 
 // The box of a node around its center: its shape and all its lines, `{ l, r, u, d }`.
 function nodeBox(n, measure) {
+  if (n.kind === 'task') {
+    const { w, h } = tileSize(n, measure)
+    return { l: w / 2, r: w / 2, u: h / 2, d: h / 2 }
+  }
   const v = visualRadius(n)
   const { above, below, right } = nodeLines(n)
   const widest = (lines) => Math.max(0, ...lines.map((l) => measure(l.text, fontCss(l.font))))
@@ -884,6 +906,7 @@ function blockLayout(graph, measure, width) {
   let y = LANE.MARGIN
   let natural = 0
   for (const block of graph.blocks) {
+    if (block.kind === 'task') continue
     const session = block.nodes.find((n) => n.id === block.root)
     const sb = box(session.id)
     natural = Math.max(natural, LANE.MARGIN + sb.l + sb.r)
@@ -948,6 +971,47 @@ function blockLayout(graph, measure, width) {
     })
     y = bottom + LANE.ROW_GAP
   }
+  // The tasks side by side, as in the harness: a column each, its tile on top and the sessions of its roles below it,
+  // each with its running subagents to its right; the columns wrap at `width`.
+  const columns = graph.blocks.filter((b) => b.kind === 'task').map((block) => {
+    const tile = box(block.root)
+    const rows = block.clusters.map((c) => {
+      const parts = [c.root, ...c.members].map(box)
+      return { c, parts, w: parts.reduce((sum, b) => sum + b.l + b.r, 0) + (parts.length - 1) * 14,
+        h: Math.max(...parts.map((b) => b.u)) + Math.max(...parts.map((b) => b.d)), up: Math.max(...parts.map((b) => b.u)) }
+    })
+    const w = Math.max(tile.l + tile.r, ...rows.map((r) => 18 + r.w))
+    const h = tile.u + tile.d + rows.reduce((sum, r) => sum + TILE.GAP + r.h, 0)
+    return { block, tile, rows, w, h }
+  })
+  let x = LANE.MARGIN
+  let rowH = 0
+  for (const col of columns) {
+    if (x > LANE.MARGIN && x + col.w > width) {
+      x = LANE.MARGIN
+      y += rowH + LANE.ROW_GAP
+      rowH = 0
+    }
+    // The tile on top, the sessions under its left edge with their text to the right.
+    nodes.set(col.block.root, { x: x + col.tile.l, y: y + col.tile.u, box: col.tile })
+    const inset = x + 18
+    let top = y + col.tile.u + col.tile.d
+    for (const r of col.rows) {
+      top += TILE.GAP
+      const lineY = top + r.up
+      let px = inset
+      ;[r.c.root, ...r.c.members].forEach((id, i) => {
+        const b = r.parts[i]
+        nodes.set(id, { x: px + b.l, y: lineY, box: b })
+        px += b.l + b.r + 14
+      })
+      top += r.h
+    }
+    natural = Math.max(natural, x + col.w + LANE.MARGIN)
+    rowH = Math.max(rowH, col.h)
+    x += col.w + LANE.GAP * 2
+  }
+  if (columns.length) y += rowH + LANE.ROW_GAP
   const right = Math.max(width, natural)
   const bounds = { x0: 0, y0: 0, x1: right + LANE.MARGIN, y1: Math.max(y, LANE.MARGIN * 2) }
   return { width, natural, nodes, bounds }
@@ -959,6 +1023,8 @@ function edgeCurve(e, layout, graph) {
   const b = layout.nodes.get(e.to)
   if (!a || !b) return null
   const from = graph.nodes.find((n) => n.id === e.from)
+  // From a task's tile straight down to the session under it.
+  if (from && from.kind === 'task') return [b.x, a.y, b.x, a.y, b.x, b.y, b.x, b.y]
   if (from && from.kind === 'workflow') return [a.x, a.y, a.x, a.y + (b.y - a.y) * 0.6, b.x, b.y - (b.y - a.y) * 0.6, b.x, b.y]
   if (Math.abs(a.y - b.y) < 1) return [a.x, a.y, a.x, a.y, b.x, b.y, b.x, b.y]
   const mid = (a.x + b.x) / 2
@@ -1205,7 +1271,44 @@ const graphView = (() => {
     for (const n of graph.nodes) if (layout.nodes.has(n.id)) drawAgent(n, ...pos(n, time), time)
   }
 
+  // A task's tile, as in the harness: its phase's colour, rows inside, ⚑ when it waits for the lead; it breathes while
+  // its role works.
+  function drawTask(n, x, y, time) {
+    const col = tone(n)
+    const { w, h } = tileSize(n, (text, font) => { ctx.font = font; return ctx.measureText(text).width })
+    ctx.beginPath()
+    ctx.roundRect(x - w / 2, y - h / 2, w, h, TILE.RADIUS)
+    ctx.fillStyle = C.card
+    ctx.fill()
+    ctx.fillStyle = rgba(col, n.state === 'ended' ? 0.08 : 0.16)
+    ctx.fill()
+    const pulse = n.state === 'running' && moving ? 0.5 + 0.5 * Math.sin(time * 3.1) : 1
+    ctx.lineWidth = px(n === hover ? 3 : n.state === 'running' ? 1.5 + 1.5 * pulse : 1.5)
+    ctx.strokeStyle = n.state === 'running' ? rgba(col, 0.45 + 0.55 * pulse) : col
+    ctx.stroke()
+    const colors = { text: C.text, muted: C.muted, accent: C.accent, blocked: C.blocked, tone: col }
+    let at = y - h / 2 + TILE.PAD_Y
+    ;(nodeLines(n).rows || []).forEach((row, i) => {
+      const mid = at + (row.font.size + 3) / 2
+      ctx.font = fontCss(row.font)
+      ctx.fillStyle = colors[row.color]
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(row.text, x - w / 2 + TILE.PAD_X, mid)
+      if (i === 0 && n.needsOwner) {
+        ctx.fillStyle = C.blocked
+        ctx.textAlign = 'right'
+        ctx.fillText('⚑', x + w / 2 - TILE.PAD_X, mid)
+      }
+      at += row.font.size + 3 + LANE.LINE_GAP
+    })
+  }
+
   function drawAgent(n, x, y, time) {
+    if (n.kind === 'task') {
+      drawTask(n, x, y, time)
+      return
+    }
     const col = tone(n)
     const v = visualRadius(n)
     if (n.state === 'running' && moving) {
@@ -1358,6 +1461,11 @@ const graphView = (() => {
     for (const n of graph.nodes) {
       if (!layout.nodes.has(n.id)) continue
       const [x, y] = pos(n, time)
+      if (n.kind === 'task') {
+        const { w, h } = tileSize(n, (text, font) => { ctx.font = font; return ctx.measureText(text).width })
+        if (Math.abs(x - wx) < w / 2 + 4 / view.k && Math.abs(y - wy) < h / 2 + 4 / view.k) return n
+        continue
+      }
       if (Math.hypot(x - wx, y - wy) < visualRadius(n) + 7 / view.k) return n
     }
     return null

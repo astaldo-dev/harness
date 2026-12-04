@@ -701,8 +701,14 @@ class Files:
                 seen.add(real)
                 roots.append({"id": f"{source}:{path}", "label": os.path.basename(path.rstrip("/")) or path,
                               "path": path, "removable": removable})
+        # Two folders of one name (a task's folder and its worktree) say their parent folder too.
+        names = [root["label"] for root in roots]
         for root in roots:
             root["missing"] = not os.path.isdir(root["path"])
+            if names.count(root["label"]) > 1:
+                parent = os.path.basename(os.path.dirname(root["path"].rstrip("/")))
+                if parent:
+                    root["label"] = f"{root['label']} · {parent}"
         return roots
 
     def send_roots(self):
