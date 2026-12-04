@@ -3165,7 +3165,10 @@ terminal each session runs in. The window gets `state` when it changed; Files ge
 folder of each open task (with its `spec.md`, from the moment the lead makes it) and its worktree as roots, and the
 roots of Files are the tabs of Git.
 
-From the window: `state` (answers `state`), the messages of Files (`files.MESSAGE_TYPES`) and of Git
+From the window: `state` (answers `state`), `start_lead` (the lead again: shows its terminal while it runs, else
+runs `harness run lead <lead>` in a terminal of this layout where only a shell waits, the one it ran in or one named
+`lead`, else in a new terminal `lead` in its folder; answers `lead_started` with `ok` and `error`), the messages of
+Files (`files.MESSAGE_TYPES`) and of Git
 (`git.MESSAGE_TYPES`); another `type` is an `error`. To the window: `state` (`lead`, `session`, `tasks`, `error`),
 `error` (`error`), and the messages of Files and Git.
 
@@ -3217,6 +3220,11 @@ class Cockpit:
         self.waiting = False
         self.current = None  # the last state, `None` before the first
         self.last = None  # the last `state` sent
+        self.terminals = []  # the last answer to `terminals`
+        self.lead_terminal = None  # the terminal the lead last ran in
+        self.starting = None  # the id of the request that starts the lead
+        self.started_at = 0.0  # when it was sent: one Panesmith does not answer is given up after STOP_S * 6
+        self.runs = 0
 
     def ask(self):
         if self.waiting:
@@ -3226,10 +3234,50 @@ class Cockpit:
         self.send({"panesmith": {"id": self.asked, "op": "terminals"}})
 
     def answer(self, reply):
-        if not isinstance(reply, dict) or reply.get("id") != self.asked:
+        if not isinstance(reply, dict):
+            return
+        if self.starting is not None and reply.get("id") == self.starting:
+            self.starting = None
+            error = None if reply.get("ok") is True else (reply.get("error") or "Panesmith refused to start the lead")
+            self.send({"type": "lead_started", "ok": error is None, "error": error})
+            return
+        if reply.get("id") != self.asked:
             return
         terminals = reply.get("terminals") if reply.get("ok") is True else []
-        self.inbox.put([item for item in terminals or [] if isinstance(item, dict)])
+        self.terminals = [item for item in terminals or [] if isinstance(item, dict)]
+        self.inbox.put(self.terminals)
+
+    def start_lead(self):
+        """The lead again: its terminal shown while it runs, else `harness run lead` in a terminal of this layout where
+        only a shell waits (the one it ran in, else one named `lead`), else in a new terminal `lead` in its folder."""
+        if self.starting is not None and time.monotonic() - self.started_at > STOP_S * 6:
+            self.starting = None
+        if self.lead is None or self.starting is not None:
+            self.send({"type": "lead_started", "ok": False, "error": "the lead is starting already" if self.lead else "This window shows no lead."})
+            return
+        with self.lock:
+            session = (self.current or {}).get("session") or None
+        self.runs += 1
+        self.starting = f"lead-{self.runs}"
+        self.started_at = time.monotonic()
+        if session and session.get("state") != "ended" and session.get("terminal"):
+            self.send({"panesmith": {"id": self.starting, "op": "show", "terminal": session["terminal"]}})
+            return
+        here = [t for t in self.terminals if t.get("here") is True and t.get("idle") is True]
+        chosen = next((t for t in here if t.get("id") == self.lead_terminal), None) or next(
+            (t for t in here if t.get("name") == "lead"), None)
+        run = {"id": self.starting, "op": "run", "command": "lead", "args": {"lead": self.lead}}
+        if chosen is not None:
+            run["terminal"] = chosen["id"]
+        else:
+            run["name"] = "lead"
+            try:
+                folder = self.store.lead(self.lead).get("dir")
+            except HarnessError:
+                folder = None
+            if folder:
+                run["dir"] = folder
+        self.send({"panesmith": run})
 
     def serve(self):
         while True:
@@ -3258,6 +3306,8 @@ class Cockpit:
 
         pids = set()
         lead_session = with_terminal(self.sessions.session(lead.get("session"), live))
+        if lead_session and lead_session.get("terminal"):
+            self.lead_terminal = lead_session["terminal"]
         if isinstance(lead.get("session"), dict):
             pids.add(lead["session"].get("pid"))
         tasks = []
@@ -3411,6 +3461,8 @@ def route(line, cockpit, files, git, send):
     kind = message.get("type") if isinstance(message, dict) else None
     if kind == "state":
         cockpit.send_state(force=True)
+    elif kind == "start_lead":
+        cockpit.start_lead()
     elif kind in files_lib.MESSAGE_TYPES:
         files.post(("message", message))
     elif kind in git_lib.MESSAGE_TYPES:

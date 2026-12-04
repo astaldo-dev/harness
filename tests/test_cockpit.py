@@ -79,3 +79,33 @@ class CockpitTest(TempCase):
         self.assertIn("no lead lead-none", sent[-1]["error"])
         self.assertEqual(cockpit_main.lead_of('{"lead": "lead-1"}'), "lead-1")
         self.assertIsNone(cockpit_main.lead_of("not json"))
+
+    def test_starts_the_lead_again_in_a_waiting_terminal_or_a_new_one_and_shows_a_running_one(self):
+        lead = self.store.new_lead("Billing", str(self.base))
+        sent = []
+        cockpit = cockpit_main.Cockpit(sent.append, Sink(), lead["id"], store=self.store)
+        runs = lambda: [m["panesmith"] for m in sent if "panesmith" in m and m["panesmith"]["op"] in ("run", "show")]
+        # No terminal waits: a new one named lead, in the lead's folder.
+        cockpit.start_lead()
+        self.assertEqual(runs()[-1] | {"id": None}, {"id": None, "op": "run", "command": "lead", "args": {"lead": lead["id"]},
+                                                     "name": "lead", "dir": str(self.base)})
+        cockpit.answer({"id": runs()[-1]["id"], "ok": True, "terminal": "t4"})
+        self.assertEqual(sent[-1], {"type": "lead_started", "ok": True, "error": None})
+        # A terminal named lead in this layout where only a shell waits: there; one busy or elsewhere is not taken.
+        cockpit.ask()
+        cockpit.answer({"id": cockpit.asked, "ok": True, "terminals": [
+            {"id": "t1", "name": "lead", "here": False, "idle": True},
+            {"id": "t2", "name": "lead", "here": True, "idle": False},
+            {"id": "t3", "name": "lead", "here": True, "idle": True},
+        ]})
+        cockpit.start_lead()
+        self.assertEqual(runs()[-1]["terminal"], "t3")
+        # One at a time.
+        cockpit.start_lead()
+        self.assertEqual(sent[-1], {"type": "lead_started", "ok": False, "error": "the lead is starting already"})
+        cockpit.answer({"id": runs()[-1]["id"], "ok": False, "error": "the terminal is busy"})
+        self.assertEqual(sent[-1], {"type": "lead_started", "ok": False, "error": "the terminal is busy"})
+        # While it runs: its terminal shows.
+        cockpit.current = {"session": {"state": "working", "terminal": "t3"}}
+        cockpit.start_lead()
+        self.assertEqual(runs()[-1] | {"id": None}, {"id": None, "op": "show", "terminal": "t3"})

@@ -101,6 +101,7 @@ button, input {
 }
 button { cursor: pointer; }
 button:hover { border-color: var(--line-strong); }
+#header .lead-btn { padding: 0 12px; font-size: 12px; }
 button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--control)); border-color: transparent; }
 input { border-radius: var(--radius); }
 
@@ -557,6 +558,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
     <span class="flag" id="h-flag" title="waiting for permission" hidden>⚑</span>
     <span class="pill neutral" id="h-open" hidden></span>
     <span class="spacer"></span>
+    <button id="h-lead" type="button" class="lead-btn" hidden></button>
   </header>
   <main id="split" data-mode="split">
     <section class="panel graph-panel">
@@ -4865,7 +4867,27 @@ function renderHeader(graph) {
   $('h-flag').hidden = !graph.flag
   $('h-open').hidden = false
   $('h-open').textContent = `${graph.totals.tasks} open`
+  // The lead again: its terminal while it runs, else started in one (a new one when none waits).
+  const running = session && session.state !== 'ended'
+  const button = $('h-lead')
+  button.hidden = false
+  button.textContent = leadStarting ? 'Starting…' : running ? 'Show lead' : session ? 'Restart lead' : 'Start lead'
+  button.title = running ? 'Show the terminal the lead runs in' : 'Run the lead in a terminal of this layout where only a shell waits, else in a new one'
+  button.disabled = leadStarting
 }
+
+let leadStarting = false
+
+$('h-lead').addEventListener('click', () => {
+  if (leadStarting) return
+  leadStarting = true
+  render()
+  Promise.resolve(panesmith.backend.send({ type: 'start_lead' })).catch((error) => {
+    leadStarting = false
+    showError(`The lead cannot be started: ${(error && error.message) || error}`)
+    render()
+  })
+})
 
 // The tasks seen so far: a task the lead just made shows its spec in Files.
 let knownTasks = null
@@ -4898,6 +4920,10 @@ function onMessage(message) {
     showNewSpecs(message)
   } else if (message.type === 'error') {
     showError(message.error)
+  } else if (message.type === 'lead_started') {
+    leadStarting = false
+    if (!message.ok) showError(`The lead did not start: ${message.error}`)
+    render()
   } else if (typeof message.type === 'string' && message.type.startsWith('git_')) {
     gitPart.onMessage(message)
   } else {

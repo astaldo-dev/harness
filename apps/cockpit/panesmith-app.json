@@ -4,5 +4,9 @@
   "html": "index.html",
   "size": "large",
   "backend": "backend.py",
-  "terminals": {}
+  "terminals": {
+    "commands": {
+      "lead": "harness run lead {lead}"
+    }
+  }
 }
