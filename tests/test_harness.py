@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import os
 import subprocess
 import sys
@@ -229,6 +230,9 @@ class PrivacyTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="replace")
             for word in ["ž", "ť", "ľ", "č"]:
                 self.assertNotIn(word, text.lower(), f"{path.relative_to(root)} has {word!r}")
+            # No e-mail address but those of examples.
+            for address in re.findall(r"[\w.+-]+@[A-Za-z][\w-]*(?:\.[A-Za-z][\w-]*)+", text):
+                self.assertRegex(address, r"@(example\.com|[\w.-]+\.test)$", f"{path.relative_to(root)} has {address!r}")
 
 
 if __name__ == "__main__":
