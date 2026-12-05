@@ -3,6 +3,8 @@
 when they want to see it (`harness attach <task>`). `HARNESS_NO_AUTOSTART` turns this off (tests, or an owner who
 starts roles themselves with `harness run`)."""
 
+from __future__ import annotations
+
 import os
 import subprocess
 

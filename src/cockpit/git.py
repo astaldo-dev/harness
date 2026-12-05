@@ -70,6 +70,8 @@ From the main thread (`post`): `("message", a window's message)` and `("roots", 
 thread of a network action sends its result to itself through `post` (`("done", ...)`).
 """
 
+from __future__ import annotations
+
 import fcntl
 import json
 import math

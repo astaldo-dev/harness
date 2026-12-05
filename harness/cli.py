@@ -18,6 +18,8 @@ lead or task: the lead runs so in its terminal of Panesmith. Workers and
 reviewers start in the background when their task moves on.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os

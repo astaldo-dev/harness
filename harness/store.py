@@ -13,6 +13,8 @@ A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
 state folder, so the windows, the agents and the owner can all use it.
 """
 
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import json

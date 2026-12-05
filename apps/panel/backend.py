@@ -23,6 +23,8 @@ A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
 state folder, so the windows, the agents and the owner can all use it.
 """
 
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import json
@@ -296,6 +298,8 @@ A subagent runs while the session works, its meta has no `finished: true` and it
 runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
 """
 
+from __future__ import annotations
+
 import glob
 import json
 import os
@@ -542,6 +546,8 @@ Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `ope
 `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
 whose every `yield` is a request to Panesmith and whose `return` is the error or `None`.
 """
+
+from __future__ import annotations
 
 import json
 import queue

@@ -52,7 +52,7 @@ the roles the agents of a plugin (`harness@panesmith-harness`).
 
 ## Needs
 
-- Python 3 and git, on Linux or macOS.
+- Python 3.9 or newer (the one of macOS will do) and git, on Linux or macOS.
 - Panesmith, and the agent you work with.
 
 ## Layout

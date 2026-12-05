@@ -17,6 +17,8 @@ Files (`files.MESSAGE_TYPES`) and of Git
 `backend.py --search` is the search child of Files.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import queue

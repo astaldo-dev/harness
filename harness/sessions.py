@@ -15,6 +15,8 @@ A subagent runs while the session works, its meta has no `finished: true` and it
 runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
 """
 
+from __future__ import annotations
+
 import glob
 import json
 import os

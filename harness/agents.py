@@ -11,6 +11,8 @@ The harness itself never asks an agent anything; it starts it in a terminal
 of Panesmith, where the owner sees and talks to it.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re

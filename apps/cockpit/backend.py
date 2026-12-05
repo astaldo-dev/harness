@@ -23,6 +23,8 @@ A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
 state folder, so the windows, the agents and the owner can all use it.
 """
 
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import json
@@ -295,6 +297,8 @@ A subagent runs while the session works, its meta has no `finished: true` and it
 `ACTIVE_S` seconds. A workflow runs while the session lives and the run has no record; its agent runs while the run
 runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
 """
+
+from __future__ import annotations
 
 import glob
 import json
@@ -578,6 +582,8 @@ To the window:
 - `add_root` (`status` `added`|`exists`|`error`, with `error`);
 - `files_error` (`error`): an error of a message, of saving or watching; errors of `search` go in `search_result`.
 """
+
+from __future__ import annotations
 
 import ctypes
 import errno
@@ -1814,6 +1820,8 @@ To the window:
 From the main thread (`post`): `("message", a window's message)` and `("roots", [...])`; `None` ends the thread. The
 thread of a network action sends its result to itself through `post` (`("done", ...)`).
 """
+
+from __future__ import annotations
 
 import fcntl
 import json
@@ -3174,6 +3182,8 @@ Files (`files.MESSAGE_TYPES`) and of Git
 
 `backend.py --search` is the search child of Files.
 """
+
+from __future__ import annotations
 
 import json
 import os

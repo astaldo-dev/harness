@@ -55,6 +55,8 @@ To the window:
 - `files_error` (`error`): an error of a message, of saving or watching; errors of `search` go in `search_result`.
 """
 
+from __future__ import annotations
+
 import ctypes
 import errno
 import fcntl

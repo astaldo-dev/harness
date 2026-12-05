@@ -19,6 +19,8 @@ Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `ope
 whose every `yield` is a request to Panesmith and whose `return` is the error or `None`.
 """
 
+from __future__ import annotations
+
 import json
 import queue
 import re
