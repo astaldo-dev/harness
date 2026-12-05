@@ -1,5 +1,5 @@
 {
-  "name": "Harness",
+  "name": "Control panel",
   "tiles": {
     "window": { "app": "harness-panel" }
   }

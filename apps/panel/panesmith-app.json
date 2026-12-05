@@ -1,6 +1,6 @@
 {
   "name": "harness-panel",
-  "title": "Harness",
+  "title": "Control panel",
   "html": "index.html",
   "size": "large",
   "backend": "backend.py",
