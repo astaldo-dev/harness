@@ -8,5 +8,13 @@
     "commands": {
       "lead": "harness run lead {lead}"
     }
+  },
+  "icon": {
+    "paths": [
+      "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16",
+      "M12 12l4-3",
+      "M8 16h8"
+    ],
+    "color": "#8b5cf6"
   }
 }

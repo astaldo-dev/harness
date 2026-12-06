@@ -9,5 +9,14 @@
       "lead": "harness run lead {lead}"
     }
   },
-  "layouts": true
+  "layouts": true,
+  "icon": {
+    "paths": [
+      "M4 5h16v14H4z",
+      "M4 9h16",
+      "M9 9v10",
+      "M12 13h5M12 16h3"
+    ],
+    "color": "#3b82f6"
+  }
 }
