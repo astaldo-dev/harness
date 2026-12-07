@@ -37,6 +37,25 @@ class Tabs(TempCase):
         self.assertEqual(sorted(b["name"] for b in state["local"]), ["feature", "main"])
         self.assertEqual([c["subject"] if "subject" in c else c.get("message") for c in state["commits"]][:1], ["first"])
 
+    def test_a_worktree_is_in_the_tab_of_its_repository(self):
+        worktree = self.base / "worktrees" / "feature"
+        git(self.repo, "worktree", "add", "-q", str(worktree), "feature")
+        roots = [{"id": f"session:{path}", "path": str(path), "missing": False} for path in (self.repo, worktree / "src")]
+        self.git.set_roots(roots)
+        tabs = self.sent("git_tabs")[-1]["tabs"]
+        self.assertEqual([(t["id"], t["path"], t["source"]) for t in tabs], [(str(self.repo), str(self.repo), "session")])
+        # Without the repository itself among the roots the tab still shows the repository, with its worktrees.
+        self.git.set_roots(roots[1:])
+        tabs = self.sent("git_tabs")[-1]["tabs"]
+        self.assertEqual([(t["path"], t["label"]) for t in tabs], [(str(self.repo), self.repo.name)])
+        self.git.handle({"type": "git_open", "repo": str(self.repo), "limit": 300})
+        state = self.sent("git_state")[-1]
+        self.assertEqual(state["head"]["branch"], "main")
+        self.assertIn(str(worktree), [w["path"] for w in state["worktrees"]])
+        # A worktree opened with “+” is its repository, which is a tab already.
+        self.git.handle({"type": "git_add_repo", "path": str(worktree)})
+        self.assertEqual(self.sent("git_add_repo")[-1]["status"], "exists")
+
     def test_checks_out_a_branch(self):
         self.git.set_roots([{"id": f"session:{self.repo}", "path": str(self.repo), "missing": False}])
         self.git.handle({"type": "git_open", "repo": str(self.repo), "limit": 300})
