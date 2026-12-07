@@ -192,11 +192,15 @@ class Cockpit:
         # The lead's folder, then each open task's: its folder with spec.md from the start, its worktree once it has one.
         # A done task's are not watched.
         roots = [lead["dir"]] if lead.get("dir") else []
+        kinds = {}
         for task in current.get("tasks", []):
             if task.get("phase") == "done":
                 continue
-            roots += [path for path in (task.get("folder"), task.get("worktree")) if path]
-        self.files.post(("sessions", roots))
+            for kind, path in (("task", task.get("folder")), ("worktree", task.get("worktree"))):
+                if path:
+                    roots.append(path)
+                    kinds.setdefault(path, kind)
+        self.files.post(("sessions", roots, kinds))
         self.send_state()
 
     def message(self):

@@ -578,18 +578,31 @@ class Git:
         self.send(message)
 
     def toplevel(self, path):
-        """The toplevel of the git work tree `path` is in; `None` when it is in none."""
+        """The toplevel of the repository `path` is in; `None` when it is in none. A linked worktree is its main
+        worktree's: one repository is one tab, its worktrees are in it. A main worktree that is bare or gone keeps the
+        linked worktree's toplevel."""
         try:
-            top = self.git_text(path, "rev-parse", "--show-toplevel").strip()
+            lines = self.git_text(path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir",
+                                  "--git-common-dir").splitlines()
         except GitError as error:
             if any(text in str(error) for text in NOT_A_REPO):
                 return None
             raise
-        return os.path.realpath(top) if top else None
+        if len(lines) < 3 or not lines[0].strip():
+            return None
+        top, gitdir, common = lines[0].strip(), lines[1].strip(), lines[2].strip()
+        top = os.path.realpath(top)
+        if os.path.realpath(gitdir) == os.path.realpath(common):
+            return top
+        main = [item for item in parse_worktrees(self.git_text(path, "worktree", "list", "--porcelain")) if item["main"]]
+        if main and os.path.isdir(main[0]["path"]):
+            return os.path.realpath(main[0]["path"])
+        return top
 
     def compute_tabs(self):
         """Tabs in this order: the session roots, the added roots, the repositories opened with “+”; the same toplevel
-        is one tab with the `source` of its first source."""
+        is one tab with the `source` of its first source. A linked worktree's toplevel is its repository's (`toplevel`):
+        a repository is one tab, however many of its worktrees are roots."""
         sources = []
         for prefix, source in (("session:", "session"), ("added:", "added")):
             for root in self.roots or []:

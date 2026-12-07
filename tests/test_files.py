@@ -60,6 +60,21 @@ class Roots(FilesCase):
         labels = [r["label"] for r in self.sent("roots")[-1]["roots"]]
         self.assertEqual(labels, [self.work.name, "retry · tasks", "retry · worktrees"])
 
+    def test_a_task_folder_and_its_worktree_say_task_and_worktree(self):
+        task, worktree = self.base / "state" / "retry", self.base / "elsewhere" / "retry"
+        task.mkdir(parents=True)
+        worktree.mkdir(parents=True)
+        files = self.make()
+        files.set_sessions([str(self.work), str(task), str(worktree)], {str(task): "task", str(worktree): "worktree"})
+        labels = [r["label"] for r in self.sent("roots")[-1]["roots"]]
+        self.assertEqual(labels, [self.work.name, "retry · task", "retry · worktree"])
+        # Through the thread as the cockpit posts them; a root of another kind still says its parent.
+        other = self.base / "mine" / "retry"
+        other.mkdir(parents=True)
+        files.handle({"type": "add_root", "path": str(other)})
+        labels = [r["label"] for r in self.sent("roots")[-1]["roots"]]
+        self.assertEqual(labels, [self.work.name, "retry · task", "retry · worktree", "retry · mine"])
+
     def test_a_relative_path_or_one_outside_the_root_is_refused(self):
         files = self.make()
         files.set_sessions([str(self.work)])

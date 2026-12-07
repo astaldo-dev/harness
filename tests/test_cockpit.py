@@ -80,7 +80,7 @@ class CockpitTest(TempCase):
         # Files gets the lead's folder and the open task's folder with its spec, from the start.
         cockpit.update(terminals)
         folder = str(self.store.task_dir(open_task["id"]))
-        self.assertEqual(files.posted[-1], ("sessions", [str(self.base), folder]))
+        self.assertEqual(files.posted[-1], ("sessions", [str(self.base), folder], {folder: "task"}))
         self.assertEqual(state["tasks"][0]["folder"], folder)
 
     def test_the_done_tasks_of_the_lead_in_the_window_show_without_sessions(self):
@@ -104,7 +104,7 @@ class CockpitTest(TempCase):
         self.store.set_done_days(None)
         cockpit.update([])
         self.assertEqual(sorted(t["id"] for t in cockpit.current["tasks"]), sorted([old["id"], fresh["id"]]))
-        self.assertEqual(files.posted[-1], ("sessions", [str(self.base)]))
+        self.assertEqual(files.posted[-1], ("sessions", [str(self.base)], {}))
 
     def test_a_window_without_a_lead_or_with_an_unknown_one_says_so(self):
         cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), None, store=self.store)

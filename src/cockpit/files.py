@@ -602,6 +602,7 @@ class Files:
         self.search_generation = 0  # every `search` raises it; an older search sends nothing
         self.search_process = None  # the running search child
         self.sessions = []  # the folders of the sessions in the layout, in their order
+        self.kinds = {}  # what a session's folder is: "task" (a task's folder) or "worktree" (a task's worktree)
         self.added = []  # absolute paths of the added roots
         self.tree_width = None  # the kept width of the tree in px; `None` is the default
         self.split = None  # the kept ratio of the splitter; `None` is the default
@@ -703,27 +704,32 @@ class Files:
                 seen.add(real)
                 roots.append({"id": f"{source}:{path}", "label": os.path.basename(path.rstrip("/")) or path,
                               "path": path, "removable": removable})
-        # Two folders of one name (a task's folder and its worktree) say their parent folder too.
+        # Two folders of one name say what they are: a task's folder `task`, its worktree `worktree`, another
+        # folder its parent folder.
         names = [root["label"] for root in roots]
         for root in roots:
             root["missing"] = not os.path.isdir(root["path"])
             if names.count(root["label"]) > 1:
-                parent = os.path.basename(os.path.dirname(root["path"].rstrip("/")))
-                if parent:
-                    root["label"] = f"{root['label']} · {parent}"
+                kind = self.kinds.get(root["path"]) if root["id"].startswith("session:") else None
+                suffix = kind or os.path.basename(os.path.dirname(root["path"].rstrip("/")))
+                if suffix:
+                    root["label"] = f"{root['label']} · {suffix}"
         return roots
 
     def send_roots(self):
         self.send({"type": "roots", "roots": self.roots(), "tree_width": self.tree_width, "split": self.split})
 
-    def set_sessions(self, paths):
-        """The folders of the sessions in the layout. Open files and watches of roots that stay are kept; a root
-        that went or changed its path is forgotten. Sends `roots` when they changed."""
+    def set_sessions(self, paths, kinds=None):
+        """The folders of the sessions in the layout; `kinds` says of some what they are (`{path: "task" or
+        "worktree"}`). Open files and watches of roots that stay are kept; a root that went or changed its path is
+        forgotten. Sends `roots` when they changed."""
         paths = [path for path in dict.fromkeys(paths) if isinstance(path, str) and os.path.isabs(path)]
-        if paths == self.sessions:
+        kinds = {path: kind for path, kind in (kinds or {}).items() if path in paths and kind in ("task", "worktree")}
+        if paths == self.sessions and kinds == self.kinds:
             return
         old = {item["id"]: item["path"] for item in self.roots()}
         self.sessions = paths
+        self.kinds = kinds
         new = {item["id"]: item["path"] for item in self.roots()}
         for root in old:
             if new.get(root) != old[root]:
@@ -1173,8 +1179,8 @@ class Files:
     # --- the thread ---
 
     def post(self, item):
-        """From another thread: `("message", a window's message)`, `("sessions", [folders])` or `None` (the end of
-        the thread)."""
+        """From another thread: `("message", a window's message)`, `("sessions", [folders])` or
+        `("sessions", [folders], {folder: kind})` (see `set_sessions`), or `None` (the end of the thread)."""
         self.inbox.put(item)
         try:
             os.write(self.wake_write, b"\0")
@@ -1185,7 +1191,7 @@ class Files:
         if item[0] == "message":
             self.handle(item[1])
         elif item[0] == "sessions":
-            self.set_sessions(item[1])
+            self.set_sessions(item[1], item[2] if len(item) > 2 else None)
 
     def serve(self):
         """The loop of the `Files` thread: `select` over the watcher and the pipe of `post`; ends at `None`."""
