@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/notes/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { visibleNotes, countText, statusOf, leadOptions, checkDraft, keyAction }`, model)
+vm.runInContext(`${source}\nthis.api = { visibleNotes, countText, statusOf, leadOptions, moveChoice, checkDraft, keyAction }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const api = model.api
 
@@ -38,6 +38,43 @@ test('a note goes to one of the leads, which says whether it runs; the one it we
   assert.equal(first.chosen, 'l1')
   assert.equal(plain(api.leadOptions(state, { lead: 'l2' })).chosen, 'l2')
   assert.deepEqual(plain(api.leadOptions({ leads: [] }, {})), { options: [], chosen: null })
+})
+
+test('the leads of the form come from each new state: a new one shows, a gone one goes, running changes', () => {
+  const later = { leads: [{ id: 'l2', name: 'Search', running: true }, { id: 'l3', name: 'Docs', running: false }] }
+  const options = plain(api.leadOptions(later, { lead: null }, 'l2')).options
+  assert.deepEqual(options.map((o) => o.id), ['l2', 'l3'])
+  assert.deepEqual(options.map((o) => [o.name, o.running, o.status]), [['Search', true, 'running'], ['Docs', false, 'not running']])
+  assert.equal(plain(api.leadOptions({ leads: [{ id: 'l4', running: false }] }, null)).options[0].name, 'l4')
+})
+
+test('the lead chosen in the form stays while it is there, even over the one the note went to', () => {
+  assert.equal(plain(api.leadOptions(state, { lead: 'l1' }, 'l2')).chosen, 'l2')
+  const more = { leads: [{ id: 'l0', name: 'New', running: false }, ...state.leads] }
+  assert.equal(plain(api.leadOptions(more, { lead: null }, 'l2')).chosen, 'l2')
+})
+
+test('when the chosen lead is gone the first is chosen, and without any lead none', () => {
+  const gone = { leads: [{ id: 'l2', name: 'Search', running: false }, { id: 'l3', name: 'Docs', running: true }] }
+  assert.equal(plain(api.leadOptions(gone, { lead: 'l1' }, 'l1')).chosen, 'l2')
+  assert.equal(plain(api.leadOptions(gone, { lead: 'l1' })).chosen, 'l2')
+  assert.deepEqual(plain(api.leadOptions({ leads: [] }, { lead: 'l1' }, 'l1')), { options: [], chosen: null })
+  assert.deepEqual(plain(api.leadOptions(null, null, null)), { options: [], chosen: null })
+  // A form that had no lead to choose takes the first that comes.
+  assert.equal(plain(api.leadOptions(gone, { lead: null }, null)).chosen, 'l2')
+})
+
+test('the arrows move the choice round the leads, Home and End to the ends', () => {
+  const options = plain(api.leadOptions(state, null)).options.concat([{ id: 'l3' }])
+  assert.equal(api.moveChoice(options, 'l1', 'ArrowDown'), 'l2')
+  assert.equal(api.moveChoice(options, 'l1', 'ArrowRight'), 'l2')
+  assert.equal(api.moveChoice(options, 'l3', 'ArrowDown'), 'l1')
+  assert.equal(api.moveChoice(options, 'l1', 'ArrowUp'), 'l3')
+  assert.equal(api.moveChoice(options, 'l2', 'ArrowLeft'), 'l1')
+  assert.equal(api.moveChoice(options, 'l2', 'Home'), 'l1')
+  assert.equal(api.moveChoice(options, 'l1', 'End'), 'l3')
+  assert.equal(api.moveChoice(options, 'l1', 'Enter'), null)
+  assert.equal(api.moveChoice([], null, 'ArrowDown'), null)
 })
 
 test('a note has a title and a body that is not too long', () => {

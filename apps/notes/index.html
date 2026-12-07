@@ -6,6 +6,8 @@
 <title>Notes</title>
 <style>
 :root {
+  /* Native parts (scrollbars, carets, autofill) follow the page's mode, light or dark, as it switches. */
+  color-scheme: light dark;
   --bg: #f4f4f5;
   --card: #ffffff;
   --control: #f4f4f5;
@@ -62,7 +64,7 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
-button, input, textarea, select { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 10px; }
+button, input, textarea { font: inherit; color: inherit; background: var(--control); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 10px; }
 button { cursor: pointer; }
 button:hover { border-color: var(--line-strong); }
 button:disabled { opacity: .5; cursor: default; }
@@ -75,7 +77,7 @@ header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8
 header h1 { font-size: 19px; font-weight: 600; margin: 0; }
 header .spacer { flex: 1; }
 .count { color: var(--muted); font-family: var(--mono); font-size: 12px; }
-#board { flex: 1; min-height: 0; overflow: auto; padding: 4px 16px 16px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; align-content: start; }
+#board { flex: 1; min-height: 0; overflow: auto; padding: 4px 16px 16px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); grid-auto-rows: max-content; gap: 14px; align-content: start; }
 .empty { grid-column: 1 / -1; color: var(--faint); text-align: center; padding: 40px 16px; }
 
 /* A note: a sheet of paper in its color. */
@@ -103,7 +105,11 @@ header .spacer { flex: 1; }
 .note .actions button:hover, .note form button:hover { background: var(--paper-field); }
 .note .actions button.armed { background: var(--blocked); color: var(--bg); border-color: transparent; }
 .note form button.primary { background: var(--paper-text); color: var(--paper); border-color: transparent; }
-.note input, .note textarea, .note select { width: 100%; background: var(--paper-field); border-color: var(--paper-line); color: var(--paper-text); border-radius: 6px; }
+.note input, .note textarea { width: 100%; background: var(--paper-field); border-color: var(--paper-line); color: var(--paper-text); border-radius: 6px; }
+.note input::placeholder, .note textarea::placeholder { color: var(--paper-muted); opacity: 1; }
+.note input:focus, .note textarea:focus { outline: none; border-color: color-mix(in srgb, var(--paper-text) 45%, transparent); background: color-mix(in srgb, var(--paper-field) 60%, var(--paper)); }
+.note :is(button, .lead):focus-visible { outline: 2px solid var(--paper-text); outline-offset: 1px; }
+::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 .note textarea { resize: vertical; min-height: 90px; line-height: 1.45; }
 .note input.title-field { font-weight: 600; font-size: 15px; }
 .note form { display: flex; flex-direction: column; gap: 8px; flex: 1; }
@@ -113,6 +119,31 @@ header .spacer { flex: 1; }
 .swatches { display: flex; gap: 6px; }
 .swatch { width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 1px solid var(--paper-line); background: var(--paper); }
 .swatch[aria-checked="true"] { outline: 2px solid var(--paper-text); outline-offset: 1px; }
+
+/* The leads to send to: rows on the paper, the chosen one marked; many of them scroll inside the form. */
+.note form .caption { font-size: 12px; color: var(--paper-muted); margin-bottom: -4px; }
+.leads { flex: none; display: flex; flex-direction: column; gap: 3px; max-height: 172px; overflow: auto; padding: 3px; margin: 0 -3px; overscroll-behavior: contain; }
+.leads[hidden], .no-lead[hidden] { display: none; }
+.lead {
+  flex: none; display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 10px; cursor: pointer; user-select: none;
+  color: var(--paper-text); background: var(--paper-field); border: 1px solid var(--paper-line); border-radius: 6px;
+}
+.lead:hover { border-color: color-mix(in srgb, var(--paper-text) 30%, transparent); }
+.lead .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--paper-muted); }
+.lead.running .dot { border-color: var(--ready); background: var(--ready); }
+.lead .name { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lead .state { flex: none; font: 500 10.5px/16px var(--mono); letter-spacing: .03em; color: var(--paper-muted); }
+.lead.running .state { color: var(--ready); }
+.lead[aria-checked="true"] { background: var(--paper-text); border-color: var(--paper-text); color: var(--paper); }
+.lead[aria-checked="true"] .name { font-weight: 600; }
+.lead[aria-checked="true"] .state { color: var(--paper); opacity: .8; }
+.lead[aria-checked="true"] .dot { border-color: var(--paper); }
+.lead[aria-checked="true"].running .dot { background: var(--paper); }
+.lead[aria-checked="true"]:focus-visible { outline-color: var(--accent); }
+.no-lead { font-size: 13px; color: var(--paper-muted); font-style: italic; padding: 8px 10px; border: 1px dashed var(--paper-line); border-radius: 6px; }
+@media (prefers-color-scheme: light) {
+  .lead.running .state, .lead.running .dot { --ready: #065f46; }
+}
 
 /* The state of a note: a small tag in the corner. */
 .tag { flex: none; display: inline-flex; align-items: center; gap: 5px; max-width: 100%; margin-left: auto; font: 500 10.5px/16px var(--mono); letter-spacing: .04em; padding: 1px 7px; border-radius: 999px; color: var(--tone); background: color-mix(in srgb, var(--tone) 14%, transparent); --tone: var(--paper-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -177,12 +208,39 @@ function statusOf(note) {
   return { tone: 'draft', label: 'Draft' }
 }
 
-// The leads a note can go to, those that run first marked; the lead it went to before is chosen.
-function leadOptions(state, note) {
+// The leads a note can go to, each saying whether it runs, and the one chosen. `picked` is what the form has chosen so
+// far (undefined when it opens): it stays while its lead is there, and when its lead is gone the first lead is chosen.
+// A form that opens chooses the lead the note went to before, else the first; without any lead nothing is chosen.
+function leadOptions(state, note, picked) {
   const leads = state && Array.isArray(state.leads) ? state.leads : []
-  const options = leads.map((lead) => ({ id: lead.id, label: `${lead.name}${lead.running ? ' · running' : ' · not running'}`, running: lead.running === true }))
-  const chosen = note && options.some((o) => o.id === note.lead) ? note.lead : (options[0] ? options[0].id : null)
+  const options = leads
+    .filter((lead) => lead && lead.id)
+    .map((lead) => {
+      const running = lead.running === true
+      const name = lead.name || lead.id
+      return { id: lead.id, name, running, status: running ? 'running' : 'not running', label: `${name} · ${running ? 'running' : 'not running'}` }
+    })
+  const has = (id) => id !== undefined && id !== null && options.some((o) => o.id === id)
+  const first = options[0] ? options[0].id : null
+  let chosen
+  if (picked !== undefined) chosen = has(picked) ? picked : first
+  else chosen = note && has(note.lead) ? note.lead : first
   return { options, chosen }
+}
+
+// The lead a key moves the choice to in the list of leads: arrows to the previous or next (round), Home and End to the
+// first and last; null for any other key.
+function moveChoice(options, chosen, key) {
+  if (!options.length) return null
+  const at = options.findIndex((o) => o.id === chosen)
+  const last = options.length - 1
+  let next
+  if (key === 'ArrowDown' || key === 'ArrowRight') next = at < 0 ? 0 : (at === last ? 0 : at + 1)
+  else if (key === 'ArrowUp' || key === 'ArrowLeft') next = at <= 0 ? last : at - 1
+  else if (key === 'Home') next = 0
+  else if (key === 'End') next = last
+  else return null
+  return options[next].id
 }
 
 // What the editor may save: a title of 1 to 200 characters and a body of at most 20 000; else why not.
@@ -333,29 +391,20 @@ function closeEditor() {
 
 // -- sending ----------------------------------------------------------------------------------------------------------
 
+// The form that sends a note: the leads to choose from on the paper itself, an extra description and Send. It stays
+// while the board changes; refresh() puts in the leads of each new state and keeps the choice and what is typed.
 function sender(note) {
   const node = paper(note.color)
   const head = el('div', 'head')
   head.append(el('div', 'title', note.title))
   node.append(head)
-  const { options, chosen } = leadOptions(current, note)
-  if (!options.length) {
-    node.append(el('div', 'body none', 'No lead yet: make one in the Control panel first.'))
-    const actions = el('div', 'actions')
-    actions.append(button('Cancel', closeSending))
-    node.append(actions)
-    return node
-  }
   const form = el('form')
-  const pick = el('label', null, 'Lead')
-  const select = el('select')
-  for (const option of options) {
-    const item = el('option', null, option.label)
-    item.value = option.id
-    item.selected = option.id === chosen
-    select.append(item)
-  }
-  pick.append(select)
+  const caption = el('div', 'caption', 'Lead')
+  caption.id = `leads-${note.id}`
+  const list = el('div', 'leads')
+  list.setAttribute('role', 'radiogroup')
+  list.setAttribute('aria-labelledby', caption.id)
+  const none = el('div', 'no-lead', 'No lead yet: make one in the Control panel first.')
   const more = el('label', null, 'Extra description (optional)')
   const extra = el('textarea')
   extra.placeholder = 'Anything the lead should know besides the note'
@@ -367,12 +416,90 @@ function sender(note) {
   submit.type = 'submit'
   const row = el('div', 'row')
   row.append(submit, button('Cancel', closeSending))
-  form.append(pick, more, problem, row)
+  form.append(caption, list, none, more, problem, row)
+
+  let options = []
+  let chosen
+  let busy = false
+  const items = new Map() // lead id -> its row, kept so focus stays on it while the list changes
+
+  function item(id) {
+    if (items.has(id)) return items.get(id)
+    const row = el('div', 'lead')
+    row.dataset.lead = id
+    row.setAttribute('role', 'radio')
+    const dot = el('span', 'dot')
+    dot.setAttribute('aria-hidden', 'true')
+    row.append(dot, el('span', 'name'), el('span', 'state'))
+    row.addEventListener('click', () => choose(id, true))
+    items.set(id, row)
+    return row
+  }
+
+  function show() {
+    for (const option of options) {
+      const row = item(option.id)
+      const on = option.id === chosen
+      row.querySelector('.name').textContent = option.name
+      row.querySelector('.state').textContent = option.status
+      row.classList.toggle('running', option.running)
+      row.setAttribute('aria-checked', String(on))
+      row.tabIndex = on ? 0 : -1
+      row.title = option.label
+    }
+    const focused = list.contains(document.activeElement) ? document.activeElement : null
+    const wanted = options.map((option) => items.get(option.id))
+    for (const [id, row] of items) if (!options.some((o) => o.id === id)) { row.remove(); items.delete(id) }
+    wanted.forEach((row, at) => { if (list.children[at] !== row) list.insertBefore(row, list.children[at] || null) })
+    list.hidden = !options.length
+    none.hidden = options.length > 0
+    // A focused lead that moved keeps the focus; one that is gone hands it to the lead chosen now, or the description.
+    if (focused && document.activeElement !== focused) (focused.isConnected ? focused : chosen ? items.get(chosen) : extra).focus()
+    submit.disabled = busy || !chosen
+  }
+
+  function choose(id, focus) {
+    if (!id) return
+    chosen = id
+    show()
+    const row = items.get(id)
+    if (focus && row) {
+      row.focus()
+      row.scrollIntoView({ block: 'nearest' })
+    }
+  }
+
+  list.addEventListener('keydown', (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return
+    const next = moveChoice(options, chosen, event.key)
+    if (next) {
+      event.preventDefault()
+      choose(next, true)
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      // Enter or Space chooses the lead in focus; Enter on the chosen one goes on to the description.
+      const row = event.target.closest('.lead')
+      if (!row) return
+      event.preventDefault()
+      if (event.key === 'Enter' && row.dataset.lead === chosen) extra.focus()
+      else choose(row.dataset.lead, true)
+    }
+  })
+
+  node.refresh = (state) => {
+    const picked = leadOptions(state, note, chosen)
+    options = picked.options
+    chosen = picked.chosen
+    show()
+  }
+  node.refresh(current)
+
   form.addEventListener('submit', (event) => {
     event.preventDefault()
+    if (!chosen) return
+    busy = true
     submit.disabled = true
     pending = { action: 'send', id: note.id }
-    send({ type: 'send', note: note.id, lead: select.value, extra: extra.value })
+    send({ type: 'send', note: note.id, lead: chosen, extra: extra.value })
   })
   form.addEventListener('keydown', (event) => {
     const action = keyAction(event)
@@ -388,9 +515,10 @@ function sender(note) {
   node.showProblem = (text) => {
     problem.textContent = text
     problem.hidden = !text
-    submit.disabled = false
+    busy = false
+    submit.disabled = !chosen
   }
-  setTimeout(() => select.focus(), 0)
+  setTimeout(() => (chosen ? items.get(chosen) : extra).focus(), 0)
   return node
 }
 
@@ -462,6 +590,7 @@ function render() {
   // A note being edited or sent that is gone meanwhile closes its form.
   if (editing && editing.id && !noteById(editing.id)) editing = null
   if (sending && !noteById(sending.id)) sending = null
+  if (sending && sending.node.refresh) sending.node.refresh(current)
   const notes = visibleNotes(current, showResolved)
   const cards = []
   if (editing && editing.id === null) cards.push(editing.node)
@@ -476,9 +605,11 @@ function render() {
     board.replaceChildren(el('div', 'empty', notesOf(current).length ? 'Every note is resolved.' : 'No notes yet: stick one with New note.'))
     return
   }
-  const focused = document.activeElement
-  board.replaceChildren(...cards)
-  if (focused && focused !== document.body && board.contains(focused) && document.activeElement !== focused) focused.focus()
+  // Take out what goes and put in what comes around the forms, without ever moving a form: a moved field loses its
+  // focus and where its caret was.
+  const keep = new Set(cards)
+  for (const child of [...board.children]) if (!keep.has(child)) child.remove()
+  cards.forEach((node, at) => { if (board.children[at] !== node) board.insertBefore(node, board.children[at] || null) })
 }
 
 $('resolved-toggle').addEventListener('click', () => {
