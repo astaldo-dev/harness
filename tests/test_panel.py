@@ -13,7 +13,9 @@ class PanelTest(TempCase):
         super().setUp()
         self.store = Store(self.base / "state")
         self.sent = []
-        self.panel = panel_main.Panel(self.sent.append, store=self.store, clock=lambda: 0.0)
+        self.started = []
+        self.panel = panel_main.Panel(self.sent.append, store=self.store, clock=lambda: 0.0,
+                                      start=lambda store, task: self.started.append(task))
         patcher = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.base / "claude")})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -154,3 +156,62 @@ class PanelTest(TempCase):
         state = self.panel.build()
         self.assertEqual([t["id"] for t in state["tasks"]], [open_task["id"]])
         self.assertEqual({l["id"]: (l["tasks"], l["open"]) for l in state["leads"]}[lead["id"]], (2, 1))
+
+    def delivered(self, approve=True):
+        task = self.store.new_task("Retry")["id"]
+        self.store.set_phase(task, "working")
+        self.store.set_phase(task, "delivery")
+        if approve:
+            self.store.approve(task, "the tests pass")
+        return task
+
+    def test_a_task_in_delivery_shows_its_iteration_and_whether_its_reviewer_approved_it(self):
+        task = self.delivered(approve=False)
+        [shown] = self.panel.build()["tasks"]
+        self.assertEqual((shown["phase"], shown["approved"], shown["iteration"], shown["needs_owner"]), ("delivery", False, 1, False))
+        self.store.approve(task)
+        self.store.set_phase(task, "working", "more")
+        self.store.set_phase(task, "delivery")
+        self.store.approve(task)
+        [shown] = self.panel.build()["tasks"]
+        self.assertEqual((shown["approved"], shown["iteration"], shown["needs_owner"]), (True, 2, True))
+
+    def test_the_owner_closes_an_approved_task(self):
+        task = self.delivered()
+        self.panel.handle({"type": "task_done", "task": task})
+        self.assertEqual(self.results()[-1], {"type": "result", "action": "task_done", "ok": True, "error": None, "task": task})
+        self.assertEqual(self.store.task(task)["phase"], "done")
+        self.assertEqual(self.sent[-1]["type"], "state")
+        self.assertEqual(self.sent[-1]["tasks"][0]["phase"], "done")
+        self.assertEqual(self.started, [])
+        # Done already: not in delivery any more.
+        self.panel.handle({"type": "task_done", "task": task})
+        self.assertFalse(self.results()[-1]["ok"])
+        self.assertIn("delivery", self.results()[-1]["error"])
+
+    def test_the_owner_asks_for_another_iteration_and_its_worker_starts(self):
+        task = self.delivered()
+        self.panel.handle({"type": "task_iterate", "task": task, "note": "  log the retries too "})
+        self.assertEqual(self.results()[-1], {"type": "result", "action": "task_iterate", "ok": True, "error": None, "task": task})
+        record = self.store.task(task)
+        self.assertEqual((record["phase"], record["iteration"], record["note_from"], record["note"], record["approved"]),
+                         ("working", 2, "owner", "log the retries too", False))
+        self.assertEqual(self.started, [task])
+
+    def test_wrong_answers_to_a_task_change_nothing(self):
+        task = self.delivered()
+        working = self.store.new_task("Other")["id"]
+        self.store.set_phase(working, "working")
+        before = self.store.task(task)
+        for bad in [{"type": "task_iterate", "task": task}, {"type": "task_iterate", "task": task, "note": "   "},
+                    {"type": "task_iterate", "task": task, "note": 5}, {"type": "task_iterate", "task": task, "note": "x" * 2001},
+                    {"type": "task_iterate", "task": working, "note": "more"}, {"type": "task_iterate", "task": "none", "note": "more"},
+                    {"type": "task_iterate", "task": ["x"], "note": "more"}, {"type": "task_iterate", "task": "../x", "note": "more"},
+                    {"type": "task_done", "task": working}, {"type": "task_done", "task": None}, {"type": "task_done"}]:
+            self.panel.handle(bad)
+            result = self.results()[-1]
+            self.assertEqual((result["action"], result["ok"]), (bad["type"], False), bad)
+            self.assertTrue(result["error"], bad)
+        self.assertEqual(self.store.task(task), before)
+        self.assertEqual(self.store.task(working)["phase"], "working")
+        self.assertEqual(self.started, [])

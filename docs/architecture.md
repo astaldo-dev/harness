@@ -10,8 +10,12 @@ All state is in one folder: `$HARNESS_STATE`, else
 - `tasks/<task>/task.json`: `id`, `title`, `lead`, `phase`, `repo`, `base`,
   `branch`, `worktree`, `note`, `needs_owner`, `created`, `updated`,
   `done_at` (when it went to `done`; a task done before the harness
-  recorded it counts its `updated`) and `sessions`, the agent session of
-  each role (`worker`, `reviewer`) that runs or ran last on it.
+  recorded it counts its `updated`), `iteration` (the worker's turn, from
+  1), `request` and `note_from` (what the iteration is to do and who asked
+  for it: `reviewer` or `owner`), `approved` (its reviewer approved it in
+  `delivery`), `reopened` (a done task opened again, until it moves on) and
+  `sessions`, the agent session of each role (`worker`, `reviewer`) that
+  runs or ran last on it.
 - `tasks/<task>/spec.md`: what the task is to do.
 - `notes/<note>.json`: a note of the owner (`note-<8 hex digits>`): `id`,
   `title` (1 to 200 characters), `body` (at most 20 000), `color` (`yellow`,
@@ -26,7 +30,7 @@ All state is in one folder: `$HARNESS_STATE`, else
 
 `harness lead remove <lead> [--tasks keep|delete]` (or the control panel)
 removes a lead: its tasks stay with `lead: null`, or their folders in
-`tasks/` go too, which is refused while one is in `working` or `review`.
+`tasks/` go too, which is refused while one is in `working` or `delivery`.
 Worktrees, branches, running sessions and the lead's layout stay.
 
 Removing a lead also puts its notes that are not resolved back to `draft`,
@@ -44,12 +48,39 @@ state at the same time.
 | From | To |
 |---|---|
 | `spec` | `working`, `done` |
-| `working` | `review`, `spec`, `done` |
-| `review` | `working`, `done` |
-| `done` | nothing |
+| `working` | `delivery`, `spec`, `done` |
+| `delivery` | `working`, `done` |
+| `done` | nothing; `harness task reopen` |
 
-A change of phase clears `needs_owner`; `harness task ask` sets it with
-the question in `note`. The move to `done` records `done_at`.
+A change of phase clears `needs_owner` and `approved`; `harness task ask`
+sets `needs_owner` with the question in `note`. The move to `done` records
+`done_at`. A task saved in `review`, the old name of `delivery`, reads as
+`delivery` and is saved so at its next write; `harness task phase <task>
+review` is `delivery`.
+
+**Delivery.** The move to `delivery` starts the reviewer. It sends the task
+back (`phase working --note`, `note_from: reviewer`) or approves it:
+`harness task approve <task> [--note]` keeps it in `delivery` with
+`approved` and `needs_owner` and the note "Reviewed: ... Done, or another
+iteration?". Then the owner decides: `phase done`, or another iteration
+with `phase working --note` (`note_from: owner`), from the lead or the
+control panel. A worker or a reviewer (`HARNESS_TASK` in its environment)
+cannot run `phase done` nor `reopen`.
+
+**Iterations.** The first move to `working` sets `iteration` 1; each move
+from `delivery` back to `working`, and each `reopen`, adds one. The first
+message of the worker says which iteration it is, whether it fixes the
+reviewer's findings or does what the owner asked, and that the spec stays
+and what is done is kept. The reviewer's says the iteration and what it
+was to do.
+
+**Reopen.** `harness task reopen <task> --note <text> [--base <branch>]`
+takes a done task back to `working` (`done_at` goes) and starts its
+worker. Its worktree and branch go on when they are there; a worktree
+removed meanwhile is made again on the branch; a removed branch is made
+anew from `--base`, else from the task's `base` while it is there, else
+the command asks for `--base`. A new base is saved on the task. `phase
+working` on a done task is refused with the advice to reopen it.
 
 ## Done tasks
 
@@ -111,15 +142,18 @@ The agent is `$HARNESS_AGENT`, else `claude`. An adapter
 `claude --agent harness:<role> "<first message>"`; a worker or reviewer as
 `claude --bg --name <role>-<task> --agent harness:<role> --permission-mode auto
 "<first message>"`, which `harness task phase` runs when the task moves to
-`working` or `review` (`harness/background.py`). What keeps one from
+`working` or `delivery` (`harness/tasks.py`, `harness/background.py`). What keeps one from
 starting becomes a question on the task for the lead.
 
 ## In Panesmith
 
 Panesmith downloads the harness, installs its apps and layouts and puts
 `bin/` on the `PATH` of its terminals. The control panel shows the tasks
-by phase in four columns (`Spec`, `Working`, `Review`, `Done`, the latest
-done first) and opens a lead's layout: its terminal, where the owner talks to
+by phase in four columns (`Spec`, `Working`, `Delivery`, `Done`, the latest
+done first); a card in `Delivery` says whether its reviewer still checks it
+or approved it, and an approved one offers `Done` (`task_done`) and
+`Another iteration` (`task_iterate` with what to do, which starts the
+worker as `phase working --note` does) and opens a lead's layout: its terminal, where the owner talks to
 the lead (`harness run lead`), and its cockpit: its agents, files and git.
 A new task's folder is in Files at once and its `spec.md` opens there.
 The cockpit shows its lead's done tasks within the window too, muted and

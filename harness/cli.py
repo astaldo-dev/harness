@@ -8,8 +8,13 @@
     harness task new <title> [--lead <lead>] [--repo <folder>] [--base <branch>]
     harness task list [--json] | show <task> | path <task>
     harness task worktree <task> [--base <branch>]
-    harness task phase <task> <spec|working|review|done> [--note <text>]
-                                  (working starts its worker, review its reviewer, in the background)
+    harness task phase <task> <spec|working|delivery|done> [--note <text>]
+                                  (working starts its worker, delivery its reviewer, in the background;
+                                  review is the old name of delivery; done only by the owner or the lead)
+    harness task approve <task> [--note <what was checked>]
+                                  (the reviewer found it right: in delivery, it waits for the owner)
+    harness task reopen <task> --note <what to do> [--base <branch>]
+                                  (a done task goes back to working as a new iteration; its worker starts)
     harness task ask <task> <what the owner is to decide>
     harness settings                       (the settings of the harness)
     harness settings done-days <n|all>     (how many days, 1 to 3650, a done task still shows in the Control panel
@@ -25,6 +30,12 @@
     harness agent install | uninstall        (the roles for the agent, $HARNESS_AGENT or claude)
     harness version
 
+A task in `delivery` ends with the owner: the reviewer approves it, then the
+owner closes it (`phase done`) or asks for another iteration
+(`phase working --note`), which the worker does in the same worktree and on
+the same branch. A worker or a reviewer (`HARNESS_TASK` is set) can neither
+close a task nor reopen one.
+
 `run` starts the role's agent in the current terminal, in the folder of its
 lead or task: the lead runs so in its terminal of Panesmith. Workers and
 reviewers start in the background when their task moves on.
@@ -39,13 +50,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import agents, background
+from . import agents
 from .store import MAX_DONE_DAYS, NOTE_COLORS, PHASES, HarnessError, Store
+from .tasks import git, make_worktree, move, note_from, prompt_for, refuse_in_task, reopen  # noqa: F401
 
 HERE = Path(__file__).resolve().parent.parent
 WAIT_S = 2.0  # how often `harness note wait` looks for a note
@@ -113,90 +124,10 @@ def wait_for_notes(store: Store, lead: str) -> list[dict]:
         time.sleep(WAIT_S)
 
 
-def git(repo: str, *args: str) -> str:
-    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=False)
-    if done.returncode != 0:
-        raise HarnessError(f"git {' '.join(args)}: {done.stderr.strip() or done.stdout.strip()}")
-    return done.stdout.strip()
-
-
-def make_worktree(store: Store, task_id: str, base: str | None) -> dict:
-    """A branch `harness/<task>` from `base` (else the repository's branch) in a worktree of its own."""
-    task = store.task(task_id)
-    if task.get("worktree") and Path(task["worktree"]).is_dir():
-        return task
-    repo = task.get("repo")
-    if not repo:
-        raise HarnessError(f"task {task_id} has no repository; give it one with harness task new --repo")
-    base = base or task.get("base") or git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    branch = f"harness/{task_id}"
-    folder = store.root / "worktrees" / task_id
-    folder.parent.mkdir(parents=True, exist_ok=True)
-    git(repo, "worktree", "add", "-b", branch, str(folder), base)
-
-    def change(record: dict) -> None:
-        record.update({"base": base, "branch": branch, "worktree": str(folder)})
-
-    return store.update_task(task_id, change)
-
-
-def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict]:
-    """The first message of `role` on lead or task `ref`, the folder it runs in and its environment."""
-    if role == "lead":
-        lead = store.lead(ref)
-        folder = lead.get("dir") or os.getcwd()
-        text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
-        waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
-        open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")
-        if waiting:
-            text += (f" {waiting} note{'s' if waiting > 1 else ''} from the owner wait{'' if waiting > 1 else 's'}"
-                     ' for you: `harness note inbox "$HARNESS_LEAD"` shows them.')
-        if open_notes:
-            text += (f" {open_notes} note{'s' if open_notes > 1 else ''} you got before {'are' if open_notes > 1 else 'is'}"
-                     ' not resolved yet: `harness note list --lead "$HARNESS_LEAD"`.')
-        return text, folder, {"HARNESS_LEAD": lead["id"]}
-    task = store.task(ref)
-    spec = store.task_dir(ref) / "spec.md"
-    folder = task.get("worktree") or task.get("repo")
-    if not folder or not Path(folder).is_dir():
-        raise HarnessError(f"task {ref} has no worktree yet: harness task worktree {ref}")
-    if role == "worker":
-        text = (
-            f"Work on task {ref}: {task['title']}. The spec is {spec}. Work in {folder}"
-            + (f" on branch {task['branch']}" if task.get("branch") else "")
-            + f". When it is done, run `harness task phase {ref} review`."
-        )
-        if task.get("note"):
-            text += f" The reviewer sent it back: {task['note']}"
-    else:
-        change = f"git -C {folder} diff {task.get('base') or 'HEAD'}...{task.get('branch') or 'HEAD'}"
-        text = (
-            f"Review task {ref}: {task['title']}. The spec is {spec}. The change is `{change}`."
-            f" Send it back with `harness task phase {ref} working --note ...` or mark it `done`."
-        )
-        if task.get("note"):
-            text += f" Last note: {task['note']}"
-    return text, folder, {"HARNESS_TASK": ref, **({"HARNESS_LEAD": task["lead"]} if task.get("lead") else {})}
-
-
-def move(store: Store, task_id: str, phase: str, note: str | None) -> dict:
-    """Moves the task to `phase`; `working` starts its worker in the background (in its worktree, made first when it
-    has a repository) and `review` its reviewer (`harness.background`)."""
-    if phase == "working":
-        task = store.task(task_id)
-        if task.get("repo") and not task.get("worktree"):
-            make_worktree(store, task_id, None)
-    record = store.set_phase(task_id, phase, note)
-    roles = {"working": "worker", "review": "reviewer"}
-    if phase in roles and background.enabled():
-        background.start(store, roles[phase], task_id, prompt_for)
-    return store.task(task_id)
-
-
 def attach(store: Store, task_id: str, role: str | None) -> None:
     """Shows the background session of the task's `role` (else of the role of its phase) in this terminal."""
     task = store.task(task_id)
-    role = role or ("reviewer" if task.get("phase") == "review" else "worker")
+    role = role or ("reviewer" if task.get("phase") == "delivery" else "worker")
     session = (task.get("sessions") or {}).get(role) or {}
     if not session.get("session"):
         raise HarnessError(f"task {task_id} has no {role} in the background")
@@ -267,8 +198,15 @@ def parser() -> argparse.ArgumentParser:
     worktree.add_argument("--base")
     phase = task.add_parser("phase")
     phase.add_argument("task")
-    phase.add_argument("phase", choices=PHASES)
+    phase.add_argument("phase", choices=[*PHASES, "review"])
     phase.add_argument("--note")
+    approve = task.add_parser("approve")
+    approve.add_argument("task")
+    approve.add_argument("--note")
+    reopen_parser = task.add_parser("reopen")
+    reopen_parser.add_argument("task")
+    reopen_parser.add_argument("--note", required=True)
+    reopen_parser.add_argument("--base")
     ask = task.add_parser("ask")
     ask.add_argument("task")
     ask.add_argument("note")
@@ -363,7 +301,14 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "worktree":
                 print(make_worktree(store, args.task, args.base)["worktree"])
             elif args.action == "phase":
-                print(line_of(move(store, args.task, args.phase, args.note)))
+                if args.phase == "done":
+                    refuse_in_task("mark a task done", f"the owner closes it; a reviewer approves it with harness task "
+                                   f"approve {args.task}")
+                print(line_of(move(store, args.task, args.phase, args.note, note_from())))
+            elif args.action == "approve":
+                print(line_of(store.approve(args.task, args.note)))
+            elif args.action == "reopen":
+                print(line_of(reopen(store, args.task, args.note, args.base)))
             else:
                 print(line_of(store.ask_owner(args.task, args.note)))
         elif args.command == "settings":

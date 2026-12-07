@@ -10,14 +10,18 @@ From the window:
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
 - `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
-  (`harness.background`): the owner talks only to the lead;
+  (`harness.background`): the owner talks to the lead, and answers here only a task its reviewer approved;
 - `show` (`task`, `role`): shows the terminal the role's session runs in;
+- `task_done` (`task`): the owner closes a task in `delivery`;
+- `task_iterate` (`task`, `note`: what to do, 1 to 2000 characters): the owner asks for another iteration of a task in
+  `delivery`, as `harness task phase <task> working --note <note>`: its worker starts again in the background, in the
+  same worktree and on the same branch;
 - `set_done_days` (`days`: 1 to 3650, or `null` for all): how long a done task still shows, here and in the cockpits
   (`Store.set_done_days`).
 
 To the window: `state` (`leads`, each with `tasks` and `open`: how many tasks it has and how many of them are not done,
 all of them, also the done ones outside the window; `tasks`: the tasks not done and the done ones within the window, a done one with its
-`done_at`; `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
+`done_at`, each with its `iteration` and `approved` (its reviewer approved it, it waits for the owner); `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
 
 Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
 `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
@@ -34,7 +38,8 @@ import threading
 import time
 
 from harness import sessions as sessions_lib
-from harness.store import HarnessError, Store, done_time, shown_tasks
+from harness import tasks as tasks_lib
+from harness.store import MAX_NOTE, HarnessError, Store, done_time, iteration_of, shown_tasks
 
 TICK_S = 2.0
 TIMEOUT_S = 30.0
@@ -49,6 +54,19 @@ def terminal_name(role, task):
     return TERMINAL.sub("-", f"{role}-{task}".lower()).strip("-")[:40]
 
 
+def start_in_background(store, task_id):
+    """Starts the role of the task's phase without holding the window up (starting one takes seconds); what fails waits
+    on the task for the owner (`harness.background`)."""
+
+    def run():
+        try:
+            tasks_lib.start_role(store, task_id)
+        except HarnessError:
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def lead_tiles(lead):
     """The layout of a lead: its terminal on the left (a bit over a third), its cockpit on the right."""
     # Named by the lead's id: Panesmith keeps the names of terminals unique, so the terminals of two leads differ.
@@ -60,9 +78,10 @@ def lead_tiles(lead):
 
 
 class Panel:
-    def __init__(self, send, store=None, sessions=None, clock=time.monotonic):
+    def __init__(self, send, store=None, sessions=None, clock=time.monotonic, start=start_in_background):
         self.send = send
         self.store = store or Store()
+        self.start = start  # starts the role of a task's phase: `start(store, task_id)`
         self.sessions = sessions or sessions_lib.Sessions()
         self.clock = clock
         self.requests = 0
@@ -110,7 +129,8 @@ class Panel:
                                    "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
                          | {"lead_name": names.get(task.get("lead")), "roles": roles,
-                            "done_at": done_time(task) if task.get("phase") == "done" else None})
+                            "done_at": done_time(task) if task.get("phase") == "done" else None,
+                            "iteration": iteration_of(task), "approved": task.get("approved") is True})
         self.sessions.forget(pids)
         # The counts of every task of a lead, the hidden done ones too: removing a lead with `tasks: delete` deletes them.
         counts = {}
@@ -154,6 +174,8 @@ class Panel:
             self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
         elif kind == "set_done_days":
             self.set_done_days(message)
+        elif kind in ("task_done", "task_iterate"):
+            self.deliver(kind, message)
         else:
             self.send({"type": "error", "error": "invalid window message"})
 
@@ -181,6 +203,33 @@ class Panel:
             except HarnessError as failure:
                 error = str(failure)
         self.send({"type": "result", "action": "set_done_days", "ok": error is None, "error": error})
+        self.send_state(force=True)
+
+    def deliver(self, action, message):
+        """The owner's answer to a task in `delivery`: `task_done` closes it, `task_iterate` sends it back to `working`
+        with what to do and starts its worker. Saved at once, then the new `state`."""
+        error = None
+        task_id = message.get("task")
+        try:
+            if not isinstance(task_id, str):
+                raise HarnessError("task is the id of a task")
+            phase = self.store.task(task_id).get("phase")
+            if phase != "delivery":
+                raise HarnessError(f"task {task_id} is in {phase}; the owner answers a task in delivery")
+            if action == "task_done":
+                tasks_lib.move(self.store, task_id, "done", None, start=False)
+            else:
+                note = message.get("note")
+                if not isinstance(note, str) or not note.strip():
+                    raise HarnessError("say what to do in the next iteration")
+                if len(note.strip()) > MAX_NOTE:
+                    raise HarnessError(f"what to do has at most {MAX_NOTE} characters")
+                tasks_lib.move(self.store, task_id, "working", note, "owner", start=False)
+                self.start(self.store, task_id)
+        except HarnessError as failure:
+            error = str(failure)
+        self.send({"type": "result", "action": action, "ok": error is None, "error": error,
+                   "task": task_id if isinstance(task_id, str) else None})
         self.send_state(force=True)
 
     # -- actions -----------------------------------------------------------------------------------------------------

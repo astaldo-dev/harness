@@ -64,8 +64,20 @@ test('a question for the owner flags the task and the graph', () => {
   assert.equal(graph.flag, true)
 })
 
+test('a task in delivery says so, its iteration, and flags the owner when it is approved', () => {
+  const graph = harnessGraph({ lead, session: null, tasks: [
+    task('a', 'delivery', [], { iteration: 2, approved: true, needs_owner: true, note: 'Reviewed. Done, or another iteration?' }),
+    task('b', 'delivery', [], { iteration: 1, approved: false }),
+  ] })
+  const [approved, checked] = graph.blocks.map((b) => b.nodes[0])
+  assert.equal(approved.stateLabel, 'delivery · iteration 2 · approved · ⚑')
+  assert.equal(approved.state, 'waiting')
+  assert.equal(checked.stateLabel, 'delivery')
+  assert.equal(graph.flag, true)
+})
+
 test('a session waiting for a permission says so; an ended one is only its node', () => {
-  const waiting = harnessGraph({ lead, session: null, tasks: [task('t', 'review', [session('R', 'reviewer', 'waiting', [], { waiting: 'Bash' })])] })
+  const waiting = harnessGraph({ lead, session: null, tasks: [task('t', 'delivery', [session('R', 'reviewer', 'waiting', [], { waiting: 'Bash' })])] })
   assert.equal(waiting.blocks[0].nodes[1].stateLabel, '⚑ waiting: Bash')
   assert.equal(waiting.flag, true)
   const ended = harnessGraph({ lead, session: session('L', 'lead', 'ended', [{ id: 's', kind: 'subagent', parent: 'L', state: 'ended' }]), tasks: [] })

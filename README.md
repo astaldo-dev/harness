@@ -2,8 +2,8 @@
 
 The harness of [Panesmith](https://astaldo.dev): a way of working with
 coding agents in which a **lead** plans with you, **workers** do one task
-each in a worktree of its own, and a **reviewer** checks every change
-before it is done. You see all of it in Panesmith: the control panel of
+each in a worktree of its own, a **reviewer** checks every change, and
+a task is done when you say so. You see all of it in Panesmith: the control panel of
 the tasks, the cockpit of each lead with its agents, files and git, the
 notes you send the leads, and the terminals the agents run in.
 
@@ -16,8 +16,8 @@ repository and make the harness your own.
 | Role | What it does |
 |---|---|
 | `lead` | Plans the work with you, writes a spec for each task, follows the tasks. Writes no code. |
-| `worker` | Does one task in its worktree as its spec says, then hands it to review. |
-| `reviewer` | Checks the change against the spec; sends it back or marks it done. Changes no files. |
+| `worker` | Does one task in its worktree as its spec says, then hands it to delivery. |
+| `reviewer` | Checks the change against the spec; sends it back or approves it for you. Changes no files. |
 
 The roles in `roles/` are a starting point, not a method: each ends with
 **Make it yours**, the place for your own rules.
@@ -29,11 +29,17 @@ agree, it moves the task to `working`, and the worker starts by itself in the
 background, in a worktree of its own. When the worker is done, the reviewer
 starts by itself too. `harness attach <task>` shows one of them in a terminal.
 
-A task goes `spec` → `working` → `review` → `done`. A reviewer sends it back
-to `working` with what to fix; anyone may ask you a question
+A task goes `spec` → `working` → `delivery` → `done`. In `delivery` the
+reviewer checks it: it sends it back to `working` with what to fix, or
+approves it (`harness task approve`). An approved task waits for you (⚑):
+close it (`Done` in the control panel, or tell the lead), or ask for
+another iteration (`Another iteration`, with what to do), which its worker
+does in the same worktree and on the same branch before the reviewer
+checks it again. Only you close a task; a done one comes back as a new
+iteration with `harness task reopen`. Anyone may ask you a question
 (`harness task ask`), which marks the task until it moves on. The harness
-keeps no metrics: a task is its title, phase, note, branch and worktree,
-and the agent session of each role that runs on it.
+keeps no metrics: a task is its title, phase, note, iteration, branch and
+worktree, and the agent session of each role that runs on it.
 
 The control panel has a column for each phase, `Done` too. A done task
 shows there and in its lead's cockpit for 30 days; the head of the `Done`
@@ -46,6 +52,9 @@ harness lead new "Billing" --dir ~/code/billing
 harness task new "Retry failed charges" --lead <lead> --repo ~/code/billing
 harness task phase <task> working  # its worker starts in the background
 harness attach <task>              # its worker's session in this terminal
+harness task phase <task> done     # approved and you agree: it is done
+harness task phase <task> working --note "Also log the retries"  # another iteration
+harness task reopen <task> --note "Retry twice, not once"         # a done task again
 harness status
 harness settings done-days 7       # done tasks show for 7 days (all: every one)
 harness lead remove <lead> --tasks keep  # or delete: its tasks go too

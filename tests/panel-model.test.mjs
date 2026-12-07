@@ -7,13 +7,38 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/panel/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, removalOf, removalText, doneAgo, doneDaysOptions }`, model)
+vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
 
 test('a task offers nothing to press: workers and reviewers start by themselves', () => {
   assert.deepEqual(actionsOf({ phase: 'working', roles: { worker: { state: 'working', background: true } } }), [])
+  assert.deepEqual(actionsOf({ phase: 'delivery', approved: false, roles: { reviewer: { state: 'working' } } }), [])
+  assert.deepEqual(actionsOf({ phase: 'done', approved: true }), [])
+})
+
+test('an approved task in Delivery waits for the owner: Done or Another iteration', () => {
+  const task = { phase: 'delivery', approved: true, needs_owner: true }
+  assert.deepEqual(plain(model.api.actionsOf(task)), [{ kind: 'task_done', label: 'Done' }, { kind: 'iterate', label: 'Another iteration' }])
+  assert.deepEqual(plain(model.api.deliveryOf(task)), { label: 'Approved · waits for you', waits: true })
+  assert.deepEqual(plain(model.api.deliveryOf({ phase: 'delivery', roles: { reviewer: { state: 'working' } } })), { label: 'The reviewer checks it', waits: false })
+  assert.deepEqual(plain(model.api.deliveryOf({ phase: 'delivery', roles: { reviewer: { state: 'ended' } } })), { label: 'Waits for its reviewer', waits: false })
+  assert.equal(model.api.deliveryOf({ phase: 'working' }), null)
+})
+
+test('a card names its iteration from the second one on', () => {
+  assert.equal(model.api.iterationLabel({ iteration: 1 }), null)
+  assert.equal(model.api.iterationLabel({}), null)
+  assert.equal(model.api.iterationLabel({ iteration: 3 }), 'iteration 3')
+})
+
+test('another iteration needs what to do, at most 2000 characters', () => {
+  assert.deepEqual(plain(model.api.iterationNote('  log the retries ')), { ok: true, note: 'log the retries' })
+  assert.equal(model.api.iterationNote('   ').ok, false)
+  assert.equal(model.api.iterationNote(null).ok, false)
+  assert.equal(model.api.iterationNote('x'.repeat(2001)).ok, false)
+  assert.equal(model.api.iterationNote('x'.repeat(2000)).ok, true)
 })
 
 test('the open tasks go into their columns, a question for the owner first', () => {
@@ -21,7 +46,8 @@ test('the open tasks go into their columns, a question for the owner first', () 
     { id: 'a', phase: 'working' }, { id: 'b', phase: 'working', needs_owner: true }, { id: 'c', phase: 'spec' },
     { id: 'd', phase: 'done' },
   ] })
-  assert.deepEqual(board.columns.map((c) => [c.phase, c.tasks.map((t) => t.id)]), [['spec', ['c']], ['working', ['b', 'a']], ['review', []], ['done', ['d']]])
+  assert.deepEqual(board.columns.map((c) => [c.phase, c.tasks.map((t) => t.id)]), [['spec', ['c']], ['working', ['b', 'a']], ['delivery', []], ['done', ['d']]])
+  assert.equal(board.columns[2].title, 'Delivery')
   assert.equal(board.done, 1)
   assert.equal(board.open, 3)
 })
@@ -29,7 +55,7 @@ test('the open tasks go into their columns, a question for the owner first', () 
 test('Done is the fourth column, the latest done first', () => {
   const board = boardOf({ tasks: [
     { id: 'early', phase: 'done', done_at: 1000 }, { id: 'late', phase: 'done', done_at: 5000 },
-    { id: 'unknown', phase: 'done', done_at: null }, { id: 'open', phase: 'review' },
+    { id: 'unknown', phase: 'done', done_at: null }, { id: 'open', phase: 'delivery' },
   ] })
   const done = board.columns[3]
   assert.deepEqual([done.phase, done.title], ['done', 'Done'])

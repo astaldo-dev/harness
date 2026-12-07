@@ -36,15 +36,75 @@ class StoreTest(unittest.TestCase):
         self.assertEqual((task["id"], task["phase"]), ("retry-failed-charges", "spec"))
         self.assertTrue((self.store.task_dir(task["id"]) / "spec.md").read_text().startswith("# Retry failed charges"))
         with self.assertRaises(HarnessError):
-            self.store.set_phase(task["id"], "review")
+            self.store.set_phase(task["id"], "delivery")
         self.store.set_phase(task["id"], "working")
-        self.store.set_phase(task["id"], "review")
+        self.store.set_phase(task["id"], "delivery")
         sent_back = self.store.set_phase(task["id"], "working", note="the test of CHF fails")
         self.assertEqual(sent_back["note"], "the test of CHF fails")
-        self.store.set_phase(task["id"], "review")
+        self.store.set_phase(task["id"], "delivery")
         self.assertEqual(self.store.set_phase(task["id"], "done")["phase"], "done")
+        for phase in ("working", "delivery", "spec"):
+            with self.assertRaises(HarnessError) as refused:
+                self.store.set_phase(task["id"], phase)
+        self.assertIn("reopen", str(refused.exception))
+
+    def test_each_turn_of_the_worker_is_an_iteration_and_says_who_sent_it_back(self):
+        task = self.store.new_task("Retry")["id"]
+        self.assertNotIn("iteration", self.store.task(task))
+        first = self.store.set_phase(task, "working")
+        self.assertEqual((first["iteration"], first.get("note_from")), (1, None))
+        self.store.set_phase(task, "delivery")
+        fix = self.store.set_phase(task, "working", "the test of CHF fails", "reviewer")
+        self.assertEqual((fix["iteration"], fix["note_from"], fix["request"], fix["note"]),
+                         (2, "reviewer", "the test of CHF fails", "the test of CHF fails"))
+        # An answer to the worker's question in the same iteration.
+        answer = self.store.set_phase(task, "working", "use CHF", "owner")
+        self.assertEqual((answer["iteration"], answer["request"], answer["note"]), (2, "the test of CHF fails", "use CHF"))
+        delivered = self.store.set_phase(task, "delivery")
+        self.assertEqual((delivered["iteration"], delivered["note"], delivered["request"]), (2, None, "the test of CHF fails"))
+        approved = self.store.approve(task, "the tests pass")
+        more = self.store.set_phase(task, "working", "also log the retries")
+        self.assertEqual((more["iteration"], more["note_from"], more["approved"]), (3, "owner", False))
+        # Back to the spec and on again: the same iteration.
+        self.store.set_phase(task, "spec")
+        self.assertEqual(self.store.set_phase(task, "working")["iteration"], 3)
         with self.assertRaises(HarnessError):
-            self.store.set_phase(task["id"], "working")
+            self.store.set_phase(task, "working", "x", "lead")
+        self.assertTrue(approved["approved"])
+
+    def test_the_reviewer_approves_a_task_in_delivery_and_it_waits_for_the_owner(self):
+        task = self.store.new_task("Retry")["id"]
+        with self.assertRaises(HarnessError):
+            self.store.approve(task)
+        self.store.set_phase(task, "working")
+        with self.assertRaises(HarnessError):
+            self.store.approve(task)
+        self.store.set_phase(task, "delivery")
+        approved = self.store.approve(task, "  the retries and their tests ")
+        self.assertEqual((approved["phase"], approved["approved"], approved["needs_owner"]), ("delivery", True, True))
+        self.assertEqual(approved["note"], "Reviewed: the retries and their tests Done, or another iteration?")
+        self.assertEqual(self.store.approve(task)["note"], "Reviewed. Done, or another iteration?")
+        with self.assertRaises(HarnessError):
+            self.store.approve(task, "x" * 2000)
+        done = self.store.set_phase(task, "done")
+        self.assertEqual((done["approved"], done["needs_owner"]), (False, False))
+
+    def test_a_task_saved_in_review_reads_as_delivery(self):
+        task = self.store.new_task("Old one")["id"]
+        self.store.set_phase(task, "working")
+        path = self.store.task_dir(task) / "task.json"
+        record = json.loads(path.read_text())
+        record["phase"] = "review"
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.store.task(task)["phase"], "delivery")
+        self.assertEqual([t["phase"] for t in self.store.tasks()], ["delivery"])
+        self.assertEqual(json.loads(path.read_text())["phase"], "review", "read only")
+        self.store.approve(task)
+        self.assertEqual(json.loads(path.read_text())["phase"], "delivery", "saved so at the next write")
+        # `review` is the old name of `delivery` when moving a task too.
+        self.store.set_phase(task, "working", "more")
+        self.assertEqual(self.store.set_phase(task, "review")["phase"], "delivery")
+        self.assertEqual(self.store.task(task)["iteration"], 2)
 
     def test_ids_are_unique_and_names_are_checked(self):
         first = self.store.new_task("Fix it")
@@ -107,7 +167,7 @@ class StoreTest(unittest.TestCase):
         self.store.set_phase(working["id"], "working")
         review = self.store.new_task("Refund", lead["id"])
         self.store.set_phase(review["id"], "working")
-        self.store.set_phase(review["id"], "review")
+        self.store.set_phase(review["id"], "delivery")
         idle = self.store.new_task("Later", lead["id"])
         before = self.store.status()
         with self.assertRaises(HarnessError) as refused:
@@ -184,6 +244,9 @@ class CliTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"HARNESS_STATE": self.state, "HARNESS_NO_AUTOSTART": "1"})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Run as the owner in a terminal: not as a worker or a reviewer, nor a lead.
+        os.environ.pop("HARNESS_TASK", None)
+        os.environ.pop("HARNESS_LEAD", None)
 
     def harness(self, *args: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -337,13 +400,151 @@ class CliTest(unittest.TestCase):
             self.assertEqual(self.harness("run", "worker", task)[0], 0)
         program, line = start.call_args.args
         self.assertEqual((program, line[:3]), ("claude", ["claude", "--agent", "harness:worker"]))
-        self.assertIn(f"harness task phase {task} review", line[3])
+        self.assertIn(f"harness task phase {task} delivery", line[3])
         self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(folder))
         self.assertEqual(os.environ["HARNESS_TASK"], task)
         self.assertEqual(json.loads(self.harness("task", "show", task)[1])["sessions"]["worker"]["pid"], os.getpid())
         with mock.patch("os.execvp") as start:
             self.harness("run", "reviewer", task)
         self.assertIn(f"diff main...harness/{task}", start.call_args.args[1][3])
+
+
+    def delivered(self, repo: str | None = None, *more: str) -> str:
+        """A task its worker handed over: in delivery."""
+        _, task, _ = self.harness("task", "new", "Retry", *(("--repo", repo) if repo else ()), *more)
+        self.assertEqual(self.harness("task", "phase", task, "working")[0], 0)
+        self.assertEqual(self.harness("task", "phase", task, "delivery")[0], 0)
+        return task
+
+    def test_a_reviewer_approves_and_only_the_owner_or_the_lead_closes_the_task(self):
+        task = self.delivered()
+        code, out, _ = self.harness("task", "approve", task, "--note", "the tests pass")
+        self.assertEqual(code, 0)
+        self.assertIn("delivery ⚑", out)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["phase"], shown["approved"], shown["note"]),
+                         ("delivery", True, "Reviewed: the tests pass Done, or another iteration?"))
+        with mock.patch.dict(os.environ, {"HARNESS_TASK": task}):
+            code, _, err = self.harness("task", "phase", task, "done")
+        self.assertEqual(code, 1)
+        self.assertIn(f"harness task approve {task}", err)
+        self.assertEqual(json.loads(self.harness("task", "show", task)[1])["phase"], "delivery")
+        with mock.patch.dict(os.environ, {"HARNESS_LEAD": "lead-1"}):
+            self.assertEqual(self.harness("task", "phase", task, "done")[0], 0)
+        self.assertEqual(json.loads(self.harness("task", "show", task)[1])["phase"], "done")
+        # Approving works only in delivery.
+        self.assertEqual(self.harness("task", "approve", task)[0], 1)
+        # The owner in a terminal closes one too.
+        other = self.delivered()
+        self.assertEqual(self.harness("task", "phase", other, "done")[0], 0)
+
+    def test_who_sends_a_task_back_and_what_the_worker_and_the_reviewer_hear_then(self):
+        repo = repository()
+        task = self.delivered(repo)
+        with mock.patch.dict(os.environ, {"HARNESS_TASK": task}):
+            self.assertEqual(self.harness("task", "phase", task, "working", "--note", "the CHF test fails")[0], 0)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["iteration"], shown["note_from"]), (2, "reviewer"))
+        store = Store()
+        text, folder, _ = cli.prompt_for(store, "worker", task)
+        self.assertEqual(folder, shown["worktree"])
+        self.assertIn("iteration 2", text)
+        self.assertIn("the reviewer's findings to fix: the CHF test fails", text)
+        self.assertIn("do not throw it away", text)
+        self.assertIn(f"harness task phase {task} delivery", text)
+        self.harness("task", "phase", task, "review")  # the old name, as an old worker says it
+        text, _, _ = cli.prompt_for(store, "reviewer", task)
+        self.assertIn("iteration 2; what the reviewer sent back to fix: the CHF test fails", text)
+        self.assertIn(f"harness task approve {task}", text)
+        self.harness("task", "approve", task)
+        self.assertEqual(self.harness("task", "phase", task, "working", "--note", "log the retries too")[0], 0)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["iteration"], shown["note_from"], shown["approved"]), (3, "owner", False))
+        text, _, _ = cli.prompt_for(store, "worker", task)
+        self.assertIn("iteration 3, with a new request of the owner: log the retries too", text)
+        self.assertNotIn("reviewer", text)
+        self.harness("task", "phase", task, "delivery")
+        text, _, _ = cli.prompt_for(store, "reviewer", task)
+        self.assertIn("iteration 3; what the owner asked for: log the retries too", text)
+        # The first iteration says none of it.
+        _, first, _ = self.harness("task", "new", "First", "--repo", repo)
+        self.harness("task", "phase", first, "working")
+        text, _, _ = cli.prompt_for(store, "worker", first)
+        self.assertNotIn("iteration", text)
+
+    def done_task(self, repo: str, *more: str) -> tuple[str, dict]:
+        task = self.delivered(repo, *more)
+        self.assertEqual(self.harness("task", "phase", task, "done")[0], 0)
+        return task, json.loads(self.harness("task", "show", task)[1])
+
+    def git(self, repo: str, *args: str) -> str:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_a_done_task_is_reopened_in_its_worktree_on_its_branch(self):
+        repo = repository()
+        task, done = self.done_task(repo)
+        (Path(done["worktree"]) / "kept.txt").write_text("kept")
+        code, _, err = self.harness("task", "phase", task, "working", "--note", "more")
+        self.assertEqual(code, 1)
+        self.assertIn(f"harness task reopen {task}", err)
+        self.assertEqual(self.harness("task", "reopen", task, "--note", " ")[0], 1, "say what to do")
+        code, out, _ = self.harness("task", "reopen", task, "--note", "retry twice, not once")
+        self.assertEqual(code, 0, out)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["phase"], shown["iteration"], shown["note_from"], shown["reopened"]), ("working", 2, "owner", True))
+        self.assertNotIn("done_at", shown)
+        self.assertEqual(shown["worktree"], done["worktree"])
+        self.assertEqual((Path(done["worktree"]) / "kept.txt").read_text(), "kept")
+        text, _, _ = cli.prompt_for(Store(), "worker", task)
+        self.assertIn("was done and is reopened", text)
+        self.assertIn("retry twice, not once", text)
+        self.assertEqual(self.harness("task", "reopen", task, "--note", "again")[0], 1, "only a done task")
+        self.harness("task", "phase", task, "delivery")
+        self.assertNotIn("reopened", json.loads(self.harness("task", "show", task)[1]))
+
+    def test_a_reopened_task_whose_worktree_was_removed_gets_it_again_on_its_branch(self):
+        repo = repository()
+        task, done = self.done_task(repo)
+        self.git(done["worktree"], "-c", "user.email=t@x.test", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "work")
+        head = self.git(done["worktree"], "rev-parse", "HEAD")
+        self.git(repo, "worktree", "remove", done["worktree"])
+        self.assertEqual(self.harness("task", "reopen", task, "--note", "more")[0], 0)
+        self.assertTrue(Path(done["worktree"]).is_dir())
+        self.assertEqual(self.git(done["worktree"], "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(done["worktree"], "branch", "--show-current"), f"harness/{task}")
+
+    def test_a_reopened_task_whose_branch_is_gone_starts_it_anew_from_its_base_or_one_given(self):
+        repo = repository()
+        task, done = self.done_task(repo)
+        self.git(repo, "worktree", "remove", done["worktree"])
+        self.git(repo, "branch", "-D", f"harness/{task}")
+        self.assertEqual(self.harness("task", "reopen", task, "--note", "more")[0], 0)
+        self.assertEqual(self.git(done["worktree"], "branch", "--show-current"), f"harness/{task}")
+        self.assertEqual(self.git(done["worktree"], "rev-parse", "HEAD"), self.git(repo, "rev-parse", "main"))
+        self.assertEqual(json.loads(self.harness("task", "show", task)[1])["base"], "main")
+        # Its base is gone too: the command asks for one.
+        self.git(repo, "branch", "feature", "main")
+        other, done = self.done_task(repo, "--base", "feature")
+        self.git(repo, "worktree", "remove", done["worktree"])
+        self.git(repo, "branch", "-D", f"harness/{other}", "feature")
+        code, _, err = self.harness("task", "reopen", other, "--note", "more")
+        self.assertEqual(code, 1)
+        self.assertIn("--base", err)
+        self.assertEqual(json.loads(self.harness("task", "show", other)[1])["phase"], "done")
+        self.assertEqual(self.harness("task", "reopen", other, "--note", "more", "--base", "nothing")[0], 1)
+        self.assertEqual(self.harness("task", "reopen", other, "--note", "more", "--base", "main")[0], 0)
+        shown = json.loads(self.harness("task", "show", other)[1])
+        self.assertEqual((shown["phase"], shown["base"]), ("working", "main"))
+        self.assertEqual(self.git(shown["worktree"], "branch", "--show-current"), f"harness/{other}")
+
+    def test_a_worker_or_a_reviewer_does_not_reopen_a_task(self):
+        repo = repository()
+        task, _ = self.done_task(repo)
+        with mock.patch.dict(os.environ, {"HARNESS_TASK": task}):
+            code, _, err = self.harness("task", "reopen", task, "--note", "more")
+        self.assertEqual(code, 1)
+        self.assertIn("worker or a reviewer", err)
+        self.assertEqual(json.loads(self.harness("task", "show", task)[1])["phase"], "done")
 
 
 class NoteStoreTest(unittest.TestCase):
@@ -417,11 +618,13 @@ class BackgroundTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("HARNESS_NO_AUTOSTART", None)
+        os.environ.pop("HARNESS_TASK", None)
+        os.environ.pop("HARNESS_LEAD", None)
         self.store = Store()
         self.repo = repository()
         self.task = self.store.new_task("Retry failed charges", repo=self.repo)["id"]
 
-    def test_working_starts_the_worker_and_review_the_reviewer(self):
+    def test_working_starts_the_worker_and_delivery_the_reviewer(self):
         calls = []
 
         real = subprocess.run
@@ -442,9 +645,20 @@ class BackgroundTest(unittest.TestCase):
             self.assertNotIn("CLAUDE_CODE_SESSION_ID", kwargs["env"], "a session started from the lead's is its own")
             self.assertEqual(kwargs["env"]["HARNESS_TASK"], self.task)
             self.assertEqual(task["sessions"]["worker"], {"role": "worker", "agent": "claude", "session": "1a2b3c4d", "background": True})
+            cli.move(self.store, self.task, "delivery", None)
+            self.assertEqual(calls[-1][0][5], "harness:reviewer")
+            self.assertEqual(self.store.task(self.task)["phase"], "delivery")
+            self.assertIn(f"harness task approve {self.task}", calls[-1][0][-1])
+            # The owner asks for another iteration: the worker starts again, in the same worktree.
+            worktree = self.store.task(self.task)["worktree"]
+            cli.move(self.store, self.task, "working", "also log the retries", "owner")
+            self.assertEqual(calls[-1][0][5], "harness:worker")
+            self.assertEqual(calls[-1][1]["cwd"], worktree)
+            self.assertIn("iteration 2", calls[-1][0][-1])
             cli.move(self.store, self.task, "review", None)
         self.assertEqual(calls[-1][0][5], "harness:reviewer")
-        self.assertEqual(self.store.task(self.task)["phase"], "review")
+        self.assertEqual(self.store.task(self.task)["phase"], "delivery")
+        self.assertEqual(len(calls), 4)
 
     def test_a_role_that_does_not_start_waits_for_the_lead(self):
         real = subprocess.run

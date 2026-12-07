@@ -31,7 +31,7 @@ from pathlib import Path
 from cockpit import files as files_lib
 from cockpit import git as git_lib
 from harness import sessions as sessions_lib
-from harness.store import HarnessError, Store, done_time
+from harness.store import HarnessError, Store, done_time, iteration_of
 
 TICK_S = 2.0
 STOP_S = 5.0
@@ -161,8 +161,8 @@ class Cockpit:
                 continue
             if task.get("phase") == "done":
                 # Shown muted, without its sessions: no one works on it any more.
-                tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "branch", "worktree")}
-                             | {"folder": str(self.store.task_dir(task["id"])), "sessions": [], "done_at": done_time(task)})
+                tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "approved", "branch", "worktree")}
+                             | {"folder": str(self.store.task_dir(task["id"])), "sessions": [], "done_at": done_time(task), "iteration": iteration_of(task)})
                 continue
             recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
             found = []
@@ -172,8 +172,8 @@ class Cockpit:
                     pids.add(recorded[role].get("pid"))
                 if session is not None:
                     found.append(session)
-            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "branch", "worktree")}
-                         | {"folder": str(self.store.task_dir(task["id"])), "sessions": found, "done_at": None})
+            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "approved", "branch", "worktree")}
+                         | {"folder": str(self.store.task_dir(task["id"])), "sessions": found, "done_at": None, "iteration": iteration_of(task)})
         self.sessions.forget(pids)
         return {"lead": {key: lead.get(key) for key in ("id", "name", "dir")}, "session": lead_session,
                 "tasks": tasks, "error": None}
