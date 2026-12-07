@@ -1,6 +1,9 @@
 {
   "name": "Control panel",
   "tiles": {
-    "window": { "app": "harness-panel" }
+    "row": [
+      { "share": 0.75, "window": { "app": "harness-panel" } },
+      { "share": 0.25, "window": { "app": "harness-notes" } }
+    ]
   }
 }

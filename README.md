@@ -96,6 +96,7 @@ the roles the agents of a plugin (`harness@panesmith-harness`).
 ## Layout
 
 - `panesmith-harness.json`: what Panesmith installs: the apps and the layout.
+- `layouts/harness.json`: the layout it starts with, Control panel: the panel on the left, Notes on the right (3 : 1).
 - `apps/panel`: the control panel: the tasks of all leads by phase (Spec, Working, Review, Done, the done ones within
   the window it sets); it opens a lead's layout.
 - `apps/cockpit`: the cockpit of a lead, with a button that starts the lead again (in a terminal of its layout
