@@ -35,12 +35,19 @@ to `working` with what to fix; anyone may ask you a question
 keeps no metrics: a task is its title, phase, note, branch and worktree,
 and the agent session of each role that runs on it.
 
+The control panel has a column for each phase, `Done` too. A done task
+shows there and in its lead's cockpit for 30 days; the head of the `Done`
+column (or `harness settings done-days <n|all>`) sets how long, for the
+panel and every cockpit. Tasks are never deleted: `harness status` and
+`harness task list` show all of them.
+
 ```
 harness lead new "Billing" --dir ~/code/billing
 harness task new "Retry failed charges" --lead <lead> --repo ~/code/billing
 harness task phase <task> working  # its worker starts in the background
 harness attach <task>              # its worker's session in this terminal
 harness status
+harness settings done-days 7       # done tasks show for 7 days (all: every one)
 harness lead remove <lead> --tasks keep  # or delete: its tasks go too
 ```
 
@@ -59,10 +66,11 @@ the roles the agents of a plugin (`harness@panesmith-harness`).
 ## Layout
 
 - `panesmith-harness.json`: what Panesmith installs: the apps and the layout.
-- `apps/panel`: the control panel: the tasks of all leads by phase; it opens a lead's layout.
+- `apps/panel`: the control panel: the tasks of all leads by phase (Spec, Working, Review, Done, the done ones within
+  the window it sets); it opens a lead's layout.
 - `apps/cockpit`: the cockpit of a lead, with a button that starts the lead again (in a terminal of its layout
   where only a shell waits, else in a new one) or shows it while it runs: its agents graph (the lead's lane, then a tile per open task with the sessions
-  of its roles under it), Files (with each task's folder and its spec from the start) and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
+  of its roles under it, then a muted tile per task done within the window), Files (with each task's folder and its spec from the start) and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
 - `bin/harness`: the command line.
 - `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
   the commands (`cli.py`).

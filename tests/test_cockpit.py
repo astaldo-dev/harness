@@ -55,7 +55,8 @@ class CockpitTest(TempCase):
             state = cockpit.build(terminals)
         self.assertEqual(state["lead"]["name"], "Billing")
         self.assertIsNone(state["session"])
-        self.assertEqual([task["id"] for task in state["tasks"]], [open_task["id"]])
+        # Its done task (done just now, within the window) comes after, without sessions.
+        self.assertEqual([(task["id"], task["phase"]) for task in state["tasks"]], [(open_task["id"], "working"), (done["id"], "done")])
         [worker] = state["tasks"][0]["sessions"]
         self.assertEqual((worker["id"], worker["role"], worker["state"], worker["terminal"]), ("S1", "worker", "working", "t7"))
         self.assertEqual([(a["label"], a["state"]) for a in worker["agents"]], [("run tests", "running")])
@@ -69,6 +70,29 @@ class CockpitTest(TempCase):
         folder = str(self.store.task_dir(open_task["id"]))
         self.assertEqual(files.posted[-1], ("sessions", [str(self.base), folder]))
         self.assertEqual(state["tasks"][0]["folder"], folder)
+
+    def test_the_done_tasks_of_the_lead_in_the_window_show_without_sessions(self):
+        lead = self.store.new_lead("Billing", str(self.base))
+        old = self.store.new_task("Old", lead["id"])
+        with mock.patch("harness.store.now", return_value=1_000):
+            self.store.set_phase(old["id"], "done")
+        fresh = self.store.new_task("Fresh", lead["id"])
+        self.store.set_session("task", fresh["id"], "worker", {"role": "worker", "agent": "claude", "pid": os.getpid()})
+        self.store.set_phase(fresh["id"], "done")
+        other = self.store.new_task("Of another lead")
+        self.store.set_phase(other["id"], "done")
+        files = Sink()
+        cockpit = cockpit_main.Cockpit(lambda message: None, files, lead["id"], store=self.store)
+        self.register(os.getpid(), "S1")
+        state = cockpit.build([])
+        [shown] = state["tasks"]
+        self.assertEqual((shown["id"], shown["phase"], shown["sessions"]), (fresh["id"], "done", []))
+        self.assertEqual(shown["done_at"], self.store.task(fresh["id"])["done_at"])
+        # The Control panel set all: the old one too, at the next update. Done tasks' folders are not watched.
+        self.store.set_done_days(None)
+        cockpit.update([])
+        self.assertEqual(sorted(t["id"] for t in cockpit.current["tasks"]), sorted([old["id"], fresh["id"]]))
+        self.assertEqual(files.posted[-1], ("sessions", [str(self.base)]))
 
     def test_a_window_without_a_lead_or_with_an_unknown_one_says_so(self):
         cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), None, store=self.store)

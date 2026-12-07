@@ -11,6 +11,9 @@
     harness task phase <task> <spec|working|review|done> [--note <text>]
                                   (working starts its worker, review its reviewer, in the background)
     harness task ask <task> <what the owner is to decide>
+    harness settings                       (the settings of the harness)
+    harness settings done-days <n|all>     (how many days, 1 to 3650, a done task still shows in the Control panel
+                                            and the cockpits; all: every one)
     harness attach <task> [worker|reviewer]   (a background session in this terminal)
     harness run lead <lead> | run worker <task> | run reviewer <task>
     harness agent install | uninstall        (the roles for the agent, $HARNESS_AGENT or claude)
@@ -31,7 +34,7 @@ import sys
 from pathlib import Path
 
 from . import agents, background
-from .store import PHASES, HarnessError, Store
+from .store import MAX_DONE_DAYS, PHASES, HarnessError, Store
 
 HERE = Path(__file__).resolve().parent.parent
 
@@ -51,6 +54,19 @@ def line_of(task: dict) -> str:
     owner = " ⚑" if task.get("needs_owner") else ""
     lead = task.get("lead") or "-"
     return f"{task['id']}\t{task['phase']}{owner}\t{lead}\t{task['title']}"
+
+
+def days_text(days) -> str:
+    return "all" if days is None else str(days)
+
+
+def parse_days(text: str):
+    """`all`, or whole days from 1 to `MAX_DONE_DAYS`."""
+    if text == "all":
+        return None
+    if not text.isdigit():
+        raise HarnessError(f"done-days is a number of days from 1 to {MAX_DONE_DAYS}, or all")
+    return int(text)
 
 
 def git(repo: str, *args: str) -> str:
@@ -205,6 +221,10 @@ def parser() -> argparse.ArgumentParser:
     ask.add_argument("task")
     ask.add_argument("note")
 
+    settings = sub.add_parser("settings", help="the settings of the harness")
+    settings_sub = settings.add_subparsers(dest="action")
+    settings_sub.add_parser("done-days", help="how many days a done task still shows").add_argument("days", help="1 to 3650, or all")
+
     attach_parser = sub.add_parser("attach", help="show a task's background session in this terminal")
     attach_parser.add_argument("task")
     attach_parser.add_argument("role", nargs="?", choices=["worker", "reviewer"])
@@ -274,6 +294,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(line_of(move(store, args.task, args.phase, args.note)))
             else:
                 print(line_of(store.ask_owner(args.task, args.note)))
+        elif args.command == "settings":
+            if args.action == "done-days":
+                store.set_done_days(parse_days(args.days))
+            print(f"done-days\t{days_text(store.settings()['done_days'])}")
         elif args.command == "run":
             run_role(store, args.role, args.ref)
         elif args.command == "attach":

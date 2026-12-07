@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harness import agents, cli  # noqa: E402
-from harness.store import HarnessError, Store  # noqa: E402
+from harness.store import DAY_MS, HarnessError, Store, shown_tasks  # noqa: E402
 
 
 def repository() -> str:
@@ -125,6 +125,58 @@ class StoreTest(unittest.TestCase):
             self.store.remove_lead(lead["id"], tasks="move")
         self.assertEqual(len(self.store.leads()), 1)
 
+    def test_a_task_records_when_it_is_done(self):
+        task = self.store.new_task("Retry")
+        self.assertNotIn("done_at", self.store.set_phase(task["id"], "working"))
+        with mock.patch("harness.store.now", return_value=1_000):
+            done = self.store.set_phase(task["id"], "done")
+        self.assertEqual((done["done_at"], done["updated"]), (1_000, 1_000))
+        # Done again (the same phase) keeps when it was done first.
+        with mock.patch("harness.store.now", return_value=2_000):
+            self.assertEqual(self.store.set_phase(task["id"], "done")["done_at"], 1_000)
+
+    def test_the_window_of_done_tasks_is_30_days_unless_set(self):
+        self.assertEqual(self.store.settings(), {"done_days": 30})
+        self.assertEqual(self.store.set_done_days(7), {"done_days": 7})
+        self.assertEqual(Store(self.store.root).settings(), {"done_days": 7})
+        self.assertEqual(self.store.set_done_days(None), {"done_days": None})
+        self.assertIsNone(json.loads((self.store.root / "settings.json").read_text())["done_days"])
+        for bad in [0, 3651, -1, 1.5, "7", True]:
+            with self.assertRaises(HarnessError):
+                self.store.set_done_days(bad)
+        self.assertEqual(self.store.settings(), {"done_days": None})
+        # A file the harness did not write: the default, the windows go on.
+        (self.store.root / "settings.json").write_text("not json")
+        self.assertEqual(self.store.settings(), {"done_days": 30})
+        (self.store.root / "settings.json").write_text('{"done_days": "many"}')
+        self.assertEqual(self.store.settings(), {"done_days": 30})
+
+    def test_the_windows_show_the_open_tasks_and_the_done_ones_in_the_window(self):
+        at = 100 * DAY_MS
+        tasks = [
+            {"id": "open", "phase": "working", "updated": 0},
+            {"id": "recent", "phase": "done", "done_at": at - 2 * DAY_MS, "updated": 0},
+            {"id": "old", "phase": "done", "done_at": at - 40 * DAY_MS, "updated": at},
+            # Done before `done_at` was recorded: its `updated`.
+            {"id": "legacy-recent", "phase": "done", "updated": at - DAY_MS},
+            {"id": "legacy-old", "phase": "done", "updated": at - 31 * DAY_MS},
+        ]
+        ids = lambda days: [task["id"] for task in shown_tasks(tasks, days, at)]
+        self.assertEqual(ids(30), ["open", "recent", "legacy-recent"])
+        self.assertEqual(ids(1), ["open", "legacy-recent"])
+        self.assertEqual(ids(None), [task["id"] for task in tasks])
+        # Through the store, with its settings.
+        old = self.store.new_task("Old")
+        with mock.patch("harness.store.now", return_value=1_000):
+            self.store.set_phase(old["id"], "done")
+        fresh = self.store.new_task("Fresh")
+        self.store.set_phase(fresh["id"], "done")
+        waiting = self.store.new_task("Waiting")
+        self.assertEqual([task["id"] for task in self.store.shown_tasks()], [fresh["id"], waiting["id"]])
+        self.store.set_done_days(None)
+        self.assertEqual(len(self.store.shown_tasks()), 3)
+        self.assertEqual(len(self.store.tasks()), 3, "the window hides, it deletes nothing")
+
 
 class CliTest(unittest.TestCase):
     def setUp(self):
@@ -182,6 +234,24 @@ class CliTest(unittest.TestCase):
         code, _, err = self.harness("lead", "remove", lead)
         self.assertEqual(code, 1)
         self.assertIn(f"no lead {lead}", err)
+
+    def test_settings_shows_and_sets_how_long_done_tasks_show(self):
+        self.assertEqual(self.harness("settings"), (0, "done-days\t30", ""))
+        self.assertEqual(self.harness("settings", "done-days", "7"), (0, "done-days\t7", ""))
+        self.assertEqual(self.harness("settings"), (0, "done-days\t7", ""))
+        self.assertEqual(self.harness("settings", "done-days", "all"), (0, "done-days\tall", ""))
+        for bad in ["0", "3651", "x", "-3", "1.5"]:
+            code, _, err = self.harness("settings", "done-days", bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("days", err)
+        self.assertEqual(self.harness("settings")[1], "done-days\tall")
+        # status and task list show every task, done or not.
+        _, task, _ = self.harness("task", "new", "Old")
+        self.harness("task", "phase", task, "done")
+        self.harness("settings", "done-days", "1")
+        with mock.patch("harness.store.now", return_value=10**15):
+            self.assertIn(task, self.harness("task", "list")[1])
+            self.assertIn(task, self.harness("status")[1])
 
     def test_a_worker_on_a_task_in_spec_makes_its_worktree_and_starts_the_work(self):
         repo = repository()

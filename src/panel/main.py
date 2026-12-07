@@ -11,9 +11,13 @@ From the window:
 - `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
   (`harness.background`): the owner talks only to the lead;
-- `show` (`task`, `role`): shows the terminal the role's session runs in.
+- `show` (`task`, `role`): shows the terminal the role's session runs in;
+- `set_done_days` (`days`: 1 to 3650, or `null` for all): how long a done task still shows, here and in the cockpits
+  (`Store.set_done_days`).
 
-To the window: `state` (`leads`, `tasks`, `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
+To the window: `state` (`leads`, each with `tasks` and `open`: how many tasks it has and how many of them are not done,
+all of them, also the done ones outside the window; `tasks`: the tasks not done and the done ones within the window, a done one with its
+`done_at`; `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
 
 Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
 `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
@@ -30,7 +34,7 @@ import threading
 import time
 
 from harness import sessions as sessions_lib
-from harness.store import HarnessError, Store
+from harness.store import HarnessError, Store, done_time, shown_tasks
 
 TICK_S = 2.0
 TIMEOUT_S = 30.0
@@ -89,10 +93,11 @@ class Panel:
             return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
 
         status = self.store.status()
+        settings = self.store.settings()
         names = {lead["id"]: lead["name"] for lead in status["leads"]}
         pids = set()
         tasks = []
-        for task in status["tasks"]:
+        for task in shown_tasks(status["tasks"], settings["done_days"]):
             recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
             roles = {}
             for role in ROLES:
@@ -104,16 +109,24 @@ class Panel:
                                    "background": session.get("background") is True,
                                    "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
-                         | {"lead_name": names.get(task.get("lead")), "roles": roles})
+                         | {"lead_name": names.get(task.get("lead")), "roles": roles,
+                            "done_at": done_time(task) if task.get("phase") == "done" else None})
         self.sessions.forget(pids)
-        leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")} for lead in status["leads"]]
-        return {"type": "state", "leads": leads, "tasks": tasks, "error": None}
+        # The counts of every task of a lead, the hidden done ones too: removing a lead with `tasks: delete` deletes them.
+        counts = {}
+        for task in status["tasks"]:
+            count = counts.setdefault(task.get("lead"), {"tasks": 0, "open": 0})
+            count["tasks"] += 1
+            count["open"] += task.get("phase") != "done"
+        leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")}
+                 | counts.get(lead["id"], {"tasks": 0, "open": 0}) for lead in status["leads"]]
+        return {"type": "state", "leads": leads, "tasks": tasks, "settings": settings, "error": None}
 
     def send_state(self, force=False):
         try:
             message = self.build()
         except HarnessError as failure:
-            message = {"type": "state", "leads": [], "tasks": [], "error": str(failure)}
+            message = {"type": "state", "leads": [], "tasks": [], "settings": None, "error": str(failure)}
         if not force and message == self.last:
             return
         self.last = message
@@ -139,6 +152,8 @@ class Panel:
             self.start_operation(kind, self.remove_lead_flow(message.get("lead"), message.get("tasks", "keep")))
         elif kind == "show":
             self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
+        elif kind == "set_done_days":
+            self.set_done_days(message)
         else:
             self.send({"type": "error", "error": "invalid window message"})
 
@@ -154,6 +169,19 @@ class Panel:
         if operation is None or body.get("id") != operation["request"]:
             return
         self.advance(body)
+
+    def set_done_days(self, message):
+        """How long a done task still shows: saved at once (it asks Panesmith nothing), then the new `state`."""
+        error = None
+        if "days" not in message:
+            error = "days is a number of days, or null for all"
+        else:
+            try:
+                self.store.set_done_days(message["days"])
+            except HarnessError as failure:
+                error = str(failure)
+        self.send({"type": "result", "action": "set_done_days", "ok": error is None, "error": error})
+        self.send_state(force=True)
 
     # -- actions -----------------------------------------------------------------------------------------------------
 
