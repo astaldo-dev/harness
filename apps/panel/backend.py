@@ -19,6 +19,9 @@ Everything lives under one folder, `state_dir()`:
 - `tasks/<id>/spec.md`: what the task is to do, written by the lead.
 - `settings.json`: the settings of the whole harness: `done_days`, how many days a done task still shows in the
   Control panel and the cockpits (`null`: all of them; without the file `DONE_DAYS`).
+- `notes/<id>.json`: a note the owner sticks on the board of Notes, with a
+  title, a body and a color; sent to a lead, it goes `draft` -> `waiting`
+  -> `delivered` -> `resolved`.
 
 A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
 (a temporary file renamed over the old one) and serialized by a lock on the
@@ -53,6 +56,13 @@ ROLES = ("lead", "worker", "reviewer")
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 MAX_TITLE = 200
 MAX_NOTE = 2000
+MAX_BODY = 20000
+
+# A note of the owner for a lead: `draft` until it is sent, `waiting` until its lead has it, `delivered` while the
+# lead works on it, `resolved` when the lead is done with it.
+NOTE_STATES = ("draft", "waiting", "delivered", "resolved")
+NOTE_COLORS = ("yellow", "pink", "blue", "green", "purple", "orange")
+NOTE_ID = re.compile(r"^note-[0-9a-f]{8}$")
 
 DONE_DAYS = 30
 MAX_DONE_DAYS = 3650
@@ -123,6 +133,26 @@ def shown_tasks(tasks: list, days, at: int | None = None) -> list:
         return list(tasks)
     since = (now() if at is None else at) - days * DAY_MS
     return [task for task in tasks if task.get("phase") != "done" or done_time(task) >= since]
+
+
+def check_text(text: str | None, what: str, limit: int = MAX_BODY) -> str:
+    """A text of a note (its body, extra description or result): at most `limit` characters, the ends trimmed."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        raise HarnessError(f"{what} is a text")
+    text = text.strip()
+    if len(text) > limit:
+        raise HarnessError(f"{what} has at most {limit} characters")
+    return text
+
+
+def check_color(color: str | None) -> str:
+    if color is None:
+        return NOTE_COLORS[0]
+    if color not in NOTE_COLORS:
+        raise HarnessError(f"a note's color is one of {', '.join(NOTE_COLORS)}")
+    return color
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -215,6 +245,12 @@ class Store:
                         f"lead {lead} has tasks a worker or reviewer may work on ({', '.join(busy)}): "
                         "keep its tasks, or remove it when they are done"
                     )
+            # Its notes that are not resolved go back to the board, sent to no one.
+            for note in self.notes():
+                if note.get("lead") == lead and note.get("state") != "resolved":
+                    note.update({"state": "draft", "lead": None, "extra": None, "sent": None, "result": None,
+                                 "updated": now()})
+                    write_json(self.note_path(note["id"]), note)
             for task in own:
                 if tasks == "delete":
                     shutil.rmtree(self.task_dir(task["id"]))
@@ -371,6 +407,107 @@ class Store:
     def shown_tasks(self) -> list[dict]:
         """The tasks the windows show (`shown_tasks` with the window of the settings)."""
         return shown_tasks(self.tasks(), self.settings()["done_days"])
+
+    # -- notes -------------------------------------------------------------------------------------------------------
+
+    def note_path(self, note: str) -> Path:
+        if not isinstance(note, str) or not NOTE_ID.match(note):
+            raise HarnessError(f"no note {note!r}: an id is note- and 8 hex digits")
+        return self.root / "notes" / f"{note}.json"
+
+    def note(self, note: str) -> dict:
+        try:
+            return read_json(self.note_path(note))
+        except FileNotFoundError:
+            raise HarnessError(f"no note {note} (harness note list shows them)") from None
+
+    def notes(self, lead: str | None = None) -> list[dict]:
+        """The notes, the oldest first; with `lead`, only those sent to it."""
+        found = []
+        for path in sorted((self.root / "notes").glob("note-*.json")):
+            try:
+                note = read_json(path)
+            except HarnessError:
+                continue
+            if lead is None or note.get("lead") == lead:
+                found.append(note)
+        return sorted(found, key=lambda note: (note.get("created", 0), note.get("id", "")))
+
+    def new_note(self, title: str, body: str | None = None, color: str | None = None) -> dict:
+        title = check_title(title)
+        body = check_text(body, "a note's body")
+        color = check_color(color)
+        with self.locked():
+            note_id = f"note-{secrets.token_hex(4)}"
+            while self.note_path(note_id).exists():
+                note_id = f"note-{secrets.token_hex(4)}"
+            stamp = now()
+            note = {"id": note_id, "title": title, "body": body, "color": color, "state": "draft",
+                    "lead": None, "extra": None, "sent": None, "result": None, "created": stamp, "updated": stamp}
+            write_json(self.note_path(note_id), note)
+        return note
+
+    def change_note(self, note: str, change) -> dict:
+        """Changes note `note` with `change(note)` under the lock and saves it."""
+        with self.locked():
+            record = self.note(note)
+            change(record)
+            record["updated"] = now()
+            write_json(self.note_path(note), record)
+        return record
+
+    def update_note(self, note: str, title: str | None = None, body: str | None = None,
+                    color: str | None = None) -> dict:
+        """A new title, body or color; what is `None` stays."""
+        fields = {}
+        if title is not None:
+            fields["title"] = check_title(title)
+        if body is not None:
+            fields["body"] = check_text(body, "a note's body")
+        if color is not None:
+            fields["color"] = check_color(color)
+        return self.change_note(note, lambda record: record.update(fields))
+
+    def remove_note(self, note: str) -> None:
+        with self.locked():
+            self.note(note)
+            self.note_path(note).unlink()
+
+    def send_note(self, note: str, lead: str, extra: str | None = None) -> dict:
+        """Sends note `note` to lead `lead`, with an extra description: it waits until the lead has it. A note sent
+        before goes to `lead` instead, anew."""
+        extra = check_text(extra, "the extra description") or None
+        self.lead(lead)
+
+        def change(record: dict) -> None:
+            record.update({"state": "waiting", "lead": lead, "extra": extra, "sent": now(), "result": None})
+
+        return self.change_note(note, change)
+
+    def deliver_notes(self, lead: str) -> list[dict]:
+        """The notes that wait for lead `lead`, from now `delivered`."""
+        self.lead(lead)
+        delivered = []
+        with self.locked():
+            for note in self.notes(lead):
+                if note.get("state") == "waiting":
+                    note["state"] = "delivered"
+                    note["updated"] = now()
+                    write_json(self.note_path(note["id"]), note)
+                    delivered.append(note)
+        return delivered
+
+    def resolve_note(self, note: str, result: str | None = None) -> dict:
+        """The lead is done with note `note`, with what came of it."""
+        result = check_text(result, "a note's result", MAX_NOTE) or None
+
+        def change(record: dict) -> None:
+            if not record.get("lead") or record.get("state") == "draft":
+                raise HarnessError(f"note {note} was sent to no lead")
+            record["state"] = "resolved"
+            record["result"] = result
+
+        return self.change_note(note, change)
 
     def status(self) -> dict:
         """Everything the windows show."""

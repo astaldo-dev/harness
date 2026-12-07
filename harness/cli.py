@@ -14,6 +14,12 @@
     harness settings                       (the settings of the harness)
     harness settings done-days <n|all>     (how many days, 1 to 3650, a done task still shows in the Control panel
                                             and the cockpits; all: every one)
+    harness note new <title> [--body <text>] [--color <color>]
+    harness note list [--lead <lead>] [--json] | show <note> | remove <note>
+    harness note send <note> --lead <lead> [--extra <text>]   (it waits for the lead)
+    harness note inbox <lead>     (the notes that wait for the lead, from now delivered)
+    harness note wait <lead>      (waits until a note comes for the lead, then as inbox)
+    harness note done <note> [--result <text>]
     harness attach <task> [worker|reviewer]   (a background session in this terminal)
     harness run lead <lead> | run worker <task> | run reviewer <task>
     harness agent install | uninstall        (the roles for the agent, $HARNESS_AGENT or claude)
@@ -22,6 +28,10 @@
 `run` starts the role's agent in the current terminal, in the folder of its
 lead or task: the lead runs so in its terminal of Panesmith. Workers and
 reviewers start in the background when their task moves on.
+
+Notes are what the owner sticks on the board of the Notes window for a lead:
+the lead runs `harness note wait` in the background, so a note sent to it
+wakes it up; one that is not running gets it when it starts.
 """
 
 from __future__ import annotations
@@ -31,12 +41,14 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import agents, background
-from .store import MAX_DONE_DAYS, PHASES, HarnessError, Store
+from .store import MAX_DONE_DAYS, NOTE_COLORS, PHASES, HarnessError, Store
 
 HERE = Path(__file__).resolve().parent.parent
+WAIT_S = 2.0  # how often `harness note wait` looks for a note
 
 
 def version() -> str:
@@ -67,6 +79,38 @@ def parse_days(text: str):
     if not text.isdigit():
         raise HarnessError(f"done-days is a number of days from 1 to {MAX_DONE_DAYS}, or all")
     return int(text)
+
+
+def line_of_note(note: dict) -> str:
+    return f"{note['id']}\t{note.get('state')}\t{note.get('lead') or '-'}\t{note['title']}"
+
+
+def print_inbox(notes: list[dict], lead: str) -> None:
+    """The notes a lead gets: what each asks, and how to say it is resolved."""
+    if not notes:
+        print(f"No note waits for {lead}.")
+        return
+    print(f"{len(notes)} note{'s' if len(notes) > 1 else ''} from the owner for {lead}:")
+    for note in notes:
+        print()
+        print(f"## {note['title']} ({note['id']})")
+        if note.get("body"):
+            print()
+            print(note["body"])
+        if note.get("extra"):
+            print()
+            print(f"Extra description: {note['extra']}")
+    print()
+    print('When one is resolved: harness note done <note> --result "<what came of it>"')
+
+
+def wait_for_notes(store: Store, lead: str) -> list[dict]:
+    """Looks every `WAIT_S` seconds until a note waits for `lead`, and delivers it."""
+    while True:
+        notes = store.deliver_notes(lead)
+        if notes:
+            return notes
+        time.sleep(WAIT_S)
 
 
 def git(repo: str, *args: str) -> str:
@@ -102,6 +146,14 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
         lead = store.lead(ref)
         folder = lead.get("dir") or os.getcwd()
         text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
+        open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")
+        if waiting:
+            text += (f" {waiting} note{'s' if waiting > 1 else ''} from the owner wait{'' if waiting > 1 else 's'}"
+                     ' for you: `harness note inbox "$HARNESS_LEAD"` shows them.')
+        if open_notes:
+            text += (f" {open_notes} note{'s' if open_notes > 1 else ''} you got before {'are' if open_notes > 1 else 'is'}"
+                     ' not resolved yet: `harness note list --lead "$HARNESS_LEAD"`.')
         return text, folder, {"HARNESS_LEAD": lead["id"]}
     task = store.task(ref)
     spec = store.task_dir(ref) / "spec.md"
@@ -225,6 +277,26 @@ def parser() -> argparse.ArgumentParser:
     settings_sub = settings.add_subparsers(dest="action")
     settings_sub.add_parser("done-days", help="how many days a done task still shows").add_argument("days", help="1 to 3650, or all")
 
+    note = sub.add_parser("note", help="the owner's notes for the leads").add_subparsers(dest="action", required=True)
+    new = note.add_parser("new")
+    new.add_argument("title")
+    new.add_argument("--body")
+    new.add_argument("--color", choices=NOTE_COLORS)
+    listing = note.add_parser("list")
+    listing.add_argument("--lead")
+    listing.add_argument("--json", action="store_true")
+    note.add_parser("show").add_argument("note")
+    note.add_parser("remove").add_argument("note")
+    send = note.add_parser("send")
+    send.add_argument("note")
+    send.add_argument("--lead", required=True)
+    send.add_argument("--extra")
+    note.add_parser("inbox").add_argument("lead")
+    note.add_parser("wait").add_argument("lead")
+    done = note.add_parser("done")
+    done.add_argument("note")
+    done.add_argument("--result")
+
     attach_parser = sub.add_parser("attach", help="show a task's background session in this terminal")
     attach_parser.add_argument("task")
     attach_parser.add_argument("role", nargs="?", choices=["worker", "reviewer"])
@@ -298,6 +370,33 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "done-days":
                 store.set_done_days(parse_days(args.days))
             print(f"done-days\t{days_text(store.settings()['done_days'])}")
+        elif args.command == "note":
+            if args.action == "new":
+                print(store.new_note(args.title, args.body, args.color)["id"])
+            elif args.action == "list":
+                notes = store.notes(args.lead)
+                if args.json:
+                    print_json(notes)
+                else:
+                    for note in notes:
+                        print(line_of_note(note))
+            elif args.action == "show":
+                print_json(store.note(args.note))
+            elif args.action == "remove":
+                store.remove_note(args.note)
+                print(f"note {args.note} is removed")
+            elif args.action == "send":
+                print(line_of_note(store.send_note(args.note, args.lead, args.extra)))
+            elif args.action == "inbox":
+                print_inbox(store.deliver_notes(args.lead), args.lead)
+            elif args.action == "wait":
+                try:
+                    notes = wait_for_notes(store, args.lead)
+                except KeyboardInterrupt:
+                    return 130
+                print_inbox(notes, args.lead)
+            else:
+                print(line_of_note(store.resolve_note(args.note, args.result)))
         elif args.command == "run":
             run_role(store, args.role, args.ref)
         elif args.command == "attach":
