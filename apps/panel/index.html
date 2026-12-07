@@ -259,13 +259,14 @@ function doneDaysOptions(saved) {
 }
 
 // What removing a lead touches: its name, how many tasks it has and how many of them are not done; null when the lead
-// is gone.
+// is gone. The counts come with the lead from the backend: they count every task, also the done ones the window
+// hides, since removing the lead with its tasks deletes those too.
 function removalOf(state, leadId) {
   const leads = state && Array.isArray(state.leads) ? state.leads : []
   const lead = leads.find((l) => l.id === leadId)
   if (!lead) return null
-  const tasks = (state && Array.isArray(state.tasks) ? state.tasks : []).filter((t) => t.lead === leadId)
-  return { id: lead.id, name: lead.name, tasks: tasks.length, open: tasks.filter((t) => t.phase !== 'done').length }
+  const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0)
+  return { id: lead.id, name: lead.name, tasks: count(lead.tasks), open: count(lead.open) }
 }
 
 function removalText(removal) {

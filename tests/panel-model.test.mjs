@@ -60,12 +60,19 @@ test('the window of done tasks offers 1, 7, 30, 90 days and all, and a value set
 })
 
 test('removing a lead says how many tasks it has and how many are not done', () => {
-  const state = { leads: [{ id: 'l1', name: 'Billing' }, { id: 'l2', name: 'Search' }], tasks: [
-    { id: 'a', lead: 'l1', phase: 'working' }, { id: 'b', lead: 'l1', phase: 'done' }, { id: 'c', lead: 'l2', phase: 'spec' },
-  ] }
+  const state = { leads: [{ id: 'l1', name: 'Billing', tasks: 2, open: 1 }, { id: 'l2', name: 'Search', tasks: 0, open: 0 }],
+    tasks: [{ id: 'a', lead: 'l1', phase: 'working' }, { id: 'b', lead: 'l1', phase: 'done' }] }
   const removal = plain(model.api.removalOf(state, 'l1'))
   assert.deepEqual(removal, { id: 'l1', name: 'Billing', tasks: 2, open: 1 })
   assert.equal(model.api.removalText(removal), '2 tasks, 1 not done')
-  assert.equal(model.api.removalText(model.api.removalOf({ leads: state.leads, tasks: [] }, 'l2')), 'no tasks')
+  assert.equal(model.api.removalText(model.api.removalOf(state, 'l2')), 'no tasks')
   assert.equal(model.api.removalOf(state, 'gone'), null)
+})
+
+test('removing a lead counts its done tasks outside the window too', () => {
+  // The lead's only task was done long ago: the board does not show it, but removing the lead with its tasks deletes it.
+  const state = { leads: [{ id: 'l1', name: 'Billing', tasks: 1, open: 0 }], tasks: [] }
+  const removal = plain(model.api.removalOf(state, 'l1'))
+  assert.deepEqual(removal, { id: 'l1', name: 'Billing', tasks: 1, open: 0 })
+  assert.equal(model.api.removalText(removal), '1 task, 0 not done')
 })

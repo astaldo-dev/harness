@@ -139,3 +139,18 @@ class PanelTest(TempCase):
             self.assertFalse(self.results()[-1]["ok"], bad)
         self.assertEqual(self.store.settings(), {"done_days": 7})
         self.assertEqual(DAY_MS, 86_400_000)
+
+    def test_the_leads_count_every_task_also_the_done_ones_outside_the_window(self):
+        lead = self.store.new_lead("Billing")
+        other = self.store.new_lead("Search")
+        old = self.store.new_task("Old", lead["id"])
+        with mock.patch("harness.store.now", return_value=1_000):
+            self.store.set_phase(old["id"], "done")
+        state = self.panel.build()
+        self.assertEqual(state["tasks"], [])
+        counts = {l["id"]: (l["tasks"], l["open"]) for l in state["leads"]}
+        self.assertEqual(counts, {lead["id"]: (1, 0), other["id"]: (0, 0)})
+        open_task = self.store.new_task("Retry", lead["id"])
+        state = self.panel.build()
+        self.assertEqual([t["id"] for t in state["tasks"]], [open_task["id"]])
+        self.assertEqual({l["id"]: (l["tasks"], l["open"]) for l in state["leads"]}[lead["id"]], (2, 1))

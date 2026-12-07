@@ -15,7 +15,8 @@ From the window:
 - `set_done_days` (`days`: 1 to 3650, or `null` for all): how long a done task still shows, here and in the cockpits
   (`Store.set_done_days`).
 
-To the window: `state` (`leads`, `tasks`: the tasks not done and the done ones within the window, a done one with its
+To the window: `state` (`leads`, each with `tasks` and `open`: how many tasks it has and how many of them are not done,
+all of them, also the done ones outside the window; `tasks`: the tasks not done and the done ones within the window, a done one with its
 `done_at`; `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
 
 Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
@@ -111,7 +112,14 @@ class Panel:
                          | {"lead_name": names.get(task.get("lead")), "roles": roles,
                             "done_at": done_time(task) if task.get("phase") == "done" else None})
         self.sessions.forget(pids)
-        leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")} for lead in status["leads"]]
+        # The counts of every task of a lead, the hidden done ones too: removing a lead with `tasks: delete` deletes them.
+        counts = {}
+        for task in status["tasks"]:
+            count = counts.setdefault(task.get("lead"), {"tasks": 0, "open": 0})
+            count["tasks"] += 1
+            count["open"] += task.get("phase") != "done"
+        leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")}
+                 | counts.get(lead["id"], {"tasks": 0, "open": 0}) for lead in status["leads"]]
         return {"type": "state", "leads": leads, "tasks": tasks, "settings": settings, "error": None}
 
     def send_state(self, force=False):
