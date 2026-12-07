@@ -31,6 +31,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import time
 from pathlib import Path
 
@@ -164,6 +165,33 @@ class Store:
             }
             write_json(self.lead_path(lead["id"]), lead)
         return lead
+
+    def remove_lead(self, lead: str, tasks: str = "keep") -> dict:
+        """Removes lead `lead`. Its tasks stay without a lead (`keep`) or go with it (`delete`: the folder of each task
+        in the state, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
+        `review`, where a worker or a reviewer may run, and then nothing changes."""
+        if tasks not in ("keep", "delete"):
+            raise HarnessError("the tasks of a removed lead are kept (keep) or deleted (delete)")
+        with self.locked():
+            self.lead(lead)
+            own = [task for task in self.tasks() if task.get("lead") == lead]
+            if tasks == "delete":
+                busy = [task["id"] for task in own if task.get("phase") in ("working", "review")]
+                if busy:
+                    raise HarnessError(
+                        f"lead {lead} has tasks a worker or reviewer may work on ({', '.join(busy)}): "
+                        "keep its tasks, or remove it when they are done"
+                    )
+            for task in own:
+                if tasks == "delete":
+                    shutil.rmtree(self.task_dir(task["id"]))
+                else:
+                    task["lead"] = None
+                    task["updated"] = now()
+                    write_json(self.task_dir(task["id"]) / "task.json", task)
+            self.lead_path(lead).unlink()
+        return {"lead": lead, "tasks": tasks, "kept": [] if tasks == "delete" else [t["id"] for t in own],
+                "deleted": [t["id"] for t in own] if tasks == "delete" else []}
 
     # -- tasks -------------------------------------------------------------------------------------------------------
 
@@ -536,6 +564,7 @@ From the window:
 - `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
   cockpit (`lead-cockpit`); the layout shows;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
+- `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
   (`harness.background`): the owner talks only to the lead;
 - `show` (`task`, `role`): shows the terminal the role's session runs in.
@@ -662,6 +691,8 @@ class Panel:
             self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
         elif kind == "open_lead":
             self.start_operation(kind, self.open_lead_flow(message.get("lead")))
+        elif kind == "remove_lead":
+            self.start_operation(kind, self.remove_lead_flow(message.get("lead"), message.get("tasks", "keep")))
         elif kind == "show":
             self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
         else:
@@ -745,6 +776,15 @@ class Panel:
                 shown = yield {"op": "show-layout", "layout": lead["layout"]}
                 return None if shown.get("ok") else self.refusal(shown)
         return (yield from self.open_layout(lead))
+
+    def remove_lead_flow(self, lead_id, tasks):
+        if not isinstance(lead_id, str):
+            return "lead is the id of a lead"
+        if tasks not in ("keep", "delete"):
+            return "the tasks of a removed lead are kept (keep) or deleted (delete)"
+        self.store.remove_lead(lead_id, tasks)
+        return None
+        yield  # a flow, though it asks Panesmith nothing
 
     def show_flow(self, task_id, role):
         if role not in ROLES or not isinstance(task_id, str):

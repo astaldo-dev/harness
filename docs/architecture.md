@@ -15,6 +15,11 @@ All state is in one folder: `$HARNESS_STATE`, else
 - `worktrees/<task>`: the worktree of a task, on branch `harness/<task>`.
 - `agents/<agent>`: what `harness agent install` wrote for an agent.
 
+`harness lead remove <lead> [--tasks keep|delete]` (or the control panel)
+removes a lead: its tasks stay with `lead: null`, or their folders in
+`tasks/` go too, which is refused while one is in `working` or `review`.
+Worktrees, branches, running sessions and the lead's layout stay.
+
 A session is `{"role", "agent", "pid"}` and nothing more. The harness keeps
 no metrics, durations or token counts.
 

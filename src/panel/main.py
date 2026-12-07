@@ -8,6 +8,7 @@ From the window:
 - `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
   cockpit (`lead-cockpit`); the layout shows;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
+- `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
   (`harness.background`): the owner talks only to the lead;
 - `show` (`task`, `role`): shows the terminal the role's session runs in.
@@ -134,6 +135,8 @@ class Panel:
             self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
         elif kind == "open_lead":
             self.start_operation(kind, self.open_lead_flow(message.get("lead")))
+        elif kind == "remove_lead":
+            self.start_operation(kind, self.remove_lead_flow(message.get("lead"), message.get("tasks", "keep")))
         elif kind == "show":
             self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
         else:
@@ -217,6 +220,15 @@ class Panel:
                 shown = yield {"op": "show-layout", "layout": lead["layout"]}
                 return None if shown.get("ok") else self.refusal(shown)
         return (yield from self.open_layout(lead))
+
+    def remove_lead_flow(self, lead_id, tasks):
+        if not isinstance(lead_id, str):
+            return "lead is the id of a lead"
+        if tasks not in ("keep", "delete"):
+            return "the tasks of a removed lead are kept (keep) or deleted (delete)"
+        self.store.remove_lead(lead_id, tasks)
+        return None
+        yield  # a flow, though it asks Panesmith nothing
 
     def show_flow(self, task_id, role):
         if role not in ROLES or not isinstance(task_id, str):

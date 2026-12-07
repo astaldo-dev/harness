@@ -2,6 +2,9 @@
 
     harness status [--json]
     harness lead new <name> [--dir <folder>] | list [--json] | show <lead>
+    harness lead remove <lead> [--tasks keep|delete]
+                                  (its tasks stay without a lead, or their folders in the state go too;
+                                  worktrees and branches stay)
     harness task new <title> [--lead <lead>] [--repo <folder>] [--base <branch>]
     harness task list [--json] | show <task> | path <task>
     harness task worktree <task> [--base <branch>]
@@ -178,6 +181,9 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--dir")
     lead.add_parser("list").add_argument("--json", action="store_true")
     lead.add_parser("show").add_argument("lead")
+    remove = lead.add_parser("remove")
+    remove.add_argument("lead")
+    remove.add_argument("--tasks", choices=["keep", "delete"], default="keep")
 
     task = sub.add_parser("task", help="tasks").add_subparsers(dest="action", required=True)
     new = task.add_parser("new")
@@ -238,6 +244,13 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     for lead in leads:
                         print(f"{lead['id']}\t{lead['name']}\t{lead.get('dir') or ''}")
+            elif args.action == "remove":
+                removed = store.remove_lead(args.lead, args.tasks)
+                print(f"lead {removed['lead']} is removed")
+                for task in removed["kept"]:
+                    print(f"{task}\tkept without a lead")
+                for task in removed["deleted"]:
+                    print(f"{task}\tdeleted")
             else:
                 print_json(store.lead(args.lead))
         elif args.command == "task":

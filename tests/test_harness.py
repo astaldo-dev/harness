@@ -73,6 +73,58 @@ class StoreTest(unittest.TestCase):
         for kept in ["tokens", "duration", "cost"]:
             self.assertNotIn(kept, record)
 
+    def test_a_removed_lead_keeps_its_tasks_without_a_lead(self):
+        lead = self.store.new_lead("Billing")
+        other = self.store.new_lead("Search")
+        mine = self.store.new_task("Retry", lead["id"])
+        self.store.set_phase(mine["id"], "working")
+        theirs = self.store.new_task("Index", other["id"])
+        removed = self.store.remove_lead(lead["id"])
+        self.assertEqual(removed, {"lead": lead["id"], "tasks": "keep", "kept": [mine["id"]], "deleted": []})
+        self.assertEqual([item["id"] for item in self.store.leads()], [other["id"]])
+        self.assertIsNone(self.store.task(mine["id"])["lead"])
+        self.assertEqual(self.store.task(mine["id"])["phase"], "working")
+        self.assertEqual(self.store.task(theirs["id"])["lead"], other["id"])
+
+    def test_a_removed_lead_can_take_its_tasks_but_only_the_folders_in_the_state(self):
+        lead = self.store.new_lead("Billing")
+        spec = self.store.new_task("Retry", lead["id"])
+        done = self.store.new_task("Refund", lead["id"])
+        self.store.set_phase(done["id"], "done")
+        other = self.store.new_task("Index")
+        worktree = self.store.root / "worktrees" / spec["id"]
+        worktree.mkdir(parents=True)
+        removed = self.store.remove_lead(lead["id"], tasks="delete")
+        self.assertEqual(sorted(removed["deleted"]), sorted([spec["id"], done["id"]]))
+        self.assertEqual([task["id"] for task in self.store.tasks()], [other["id"]])
+        self.assertFalse(self.store.task_dir(spec["id"]).exists())
+        self.assertTrue(worktree.is_dir())
+        self.assertEqual(self.store.leads(), [])
+
+    def test_a_lead_is_not_removed_with_tasks_a_worker_or_reviewer_may_work_on(self):
+        lead = self.store.new_lead("Billing")
+        working = self.store.new_task("Retry", lead["id"])
+        self.store.set_phase(working["id"], "working")
+        review = self.store.new_task("Refund", lead["id"])
+        self.store.set_phase(review["id"], "working")
+        self.store.set_phase(review["id"], "review")
+        idle = self.store.new_task("Later", lead["id"])
+        before = self.store.status()
+        with self.assertRaises(HarnessError) as refused:
+            self.store.remove_lead(lead["id"], tasks="delete")
+        self.assertIn(working["id"], str(refused.exception))
+        self.assertIn(review["id"], str(refused.exception))
+        self.assertNotIn(idle["id"], str(refused.exception))
+        self.assertEqual(self.store.status(), before)
+
+    def test_removing_an_unknown_lead_or_with_another_choice_is_refused(self):
+        with self.assertRaises(HarnessError):
+            self.store.remove_lead("lead-none")
+        lead = self.store.new_lead("Billing")
+        with self.assertRaises(HarnessError):
+            self.store.remove_lead(lead["id"], tasks="move")
+        self.assertEqual(len(self.store.leads()), 1)
+
 
 class CliTest(unittest.TestCase):
     def setUp(self):
@@ -107,6 +159,29 @@ class CliTest(unittest.TestCase):
         code, _, err = self.harness("task", "worktree", task)
         self.assertEqual(code, 1)
         self.assertIn("no repository", err)
+
+    def test_a_lead_is_removed_with_its_tasks_kept_or_deleted(self):
+        _, lead, _ = self.harness("lead", "new", "Billing")
+        _, task, _ = self.harness("task", "new", "Retry", "--lead", lead)
+        code, out, _ = self.harness("lead", "remove", lead)
+        self.assertEqual(code, 0)
+        self.assertIn(f"lead {lead} is removed", out)
+        self.assertIn(f"{task}\tkept without a lead", out)
+        self.assertIsNone(json.loads(self.harness("task", "show", task)[1])["lead"])
+        _, lead, _ = self.harness("lead", "new", "Search")
+        _, task, _ = self.harness("task", "new", "Index", "--lead", lead)
+        self.harness("task", "phase", task, "working")
+        code, _, err = self.harness("lead", "remove", lead, "--tasks", "delete")
+        self.assertEqual(code, 1)
+        self.assertIn(task, err)
+        self.harness("task", "phase", task, "done")
+        code, out, _ = self.harness("lead", "remove", lead, "--tasks", "delete")
+        self.assertEqual(code, 0)
+        self.assertIn(f"{task}\tdeleted", out)
+        self.assertEqual(self.harness("task", "show", task)[0], 1)
+        code, _, err = self.harness("lead", "remove", lead)
+        self.assertEqual(code, 1)
+        self.assertIn(f"no lead {lead}", err)
 
     def test_a_worker_on_a_task_in_spec_makes_its_worktree_and_starts_the_work(self):
         repo = repository()
