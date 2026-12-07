@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/panel/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf }`, model)
+vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, removalOf, removalText }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
@@ -24,4 +24,15 @@ test('the open tasks go into their columns, a question for the owner first', () 
   assert.deepEqual(board.columns.map((c) => [c.phase, c.tasks.map((t) => t.id)]), [['spec', ['c']], ['working', ['b', 'a']], ['review', []]])
   assert.deepEqual(board.done.map((t) => t.id), ['d'])
   assert.equal(board.open, 3)
+})
+
+test('removing a lead says how many tasks it has and how many are not done', () => {
+  const state = { leads: [{ id: 'l1', name: 'Billing' }, { id: 'l2', name: 'Search' }], tasks: [
+    { id: 'a', lead: 'l1', phase: 'working' }, { id: 'b', lead: 'l1', phase: 'done' }, { id: 'c', lead: 'l2', phase: 'spec' },
+  ] }
+  const removal = plain(model.api.removalOf(state, 'l1'))
+  assert.deepEqual(removal, { id: 'l1', name: 'Billing', tasks: 2, open: 1 })
+  assert.equal(model.api.removalText(removal), '2 tasks, 1 not done')
+  assert.equal(model.api.removalText(model.api.removalOf({ leads: state.leads, tasks: [] }, 'l2')), 'no tasks')
+  assert.equal(model.api.removalOf(state, 'gone'), null)
 })

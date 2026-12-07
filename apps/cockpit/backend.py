@@ -31,6 +31,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import time
 from pathlib import Path
 
@@ -164,6 +165,33 @@ class Store:
             }
             write_json(self.lead_path(lead["id"]), lead)
         return lead
+
+    def remove_lead(self, lead: str, tasks: str = "keep") -> dict:
+        """Removes lead `lead`. Its tasks stay without a lead (`keep`) or go with it (`delete`: the folder of each task
+        in the state, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
+        `review`, where a worker or a reviewer may run, and then nothing changes."""
+        if tasks not in ("keep", "delete"):
+            raise HarnessError("the tasks of a removed lead are kept (keep) or deleted (delete)")
+        with self.locked():
+            self.lead(lead)
+            own = [task for task in self.tasks() if task.get("lead") == lead]
+            if tasks == "delete":
+                busy = [task["id"] for task in own if task.get("phase") in ("working", "review")]
+                if busy:
+                    raise HarnessError(
+                        f"lead {lead} has tasks a worker or reviewer may work on ({', '.join(busy)}): "
+                        "keep its tasks, or remove it when they are done"
+                    )
+            for task in own:
+                if tasks == "delete":
+                    shutil.rmtree(self.task_dir(task["id"]))
+                else:
+                    task["lead"] = None
+                    task["updated"] = now()
+                    write_json(self.task_dir(task["id"]) / "task.json", task)
+            self.lead_path(lead).unlink()
+        return {"lead": lead, "tasks": tasks, "kept": [] if tasks == "delete" else [t["id"] for t in own],
+                "deleted": [t["id"] for t in own] if tasks == "delete" else []}
 
     # -- tasks -------------------------------------------------------------------------------------------------------
 

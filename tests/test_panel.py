@@ -83,3 +83,30 @@ class PanelTest(TempCase):
         [shown] = state["tasks"]
         self.assertEqual((shown["lead_name"], shown["needs_owner"], shown["note"]), ("Billing", True, "Which currency?"))
         self.assertEqual(shown["roles"], {"worker": {"state": "working", "waiting": None, "background": False, "terminal": "t3"}})
+
+    def test_removing_a_lead_from_the_panel(self):
+        lead = self.store.new_lead("Billing")
+        task = self.store.new_task("Retry", lead["id"])
+        self.store.set_phase(task["id"], "working")
+        self.panel.handle({"type": "remove_lead", "lead": lead["id"], "tasks": "delete"})
+        result = self.results()[-1]
+        self.assertEqual((result["action"], result["ok"]), ("remove_lead", False))
+        self.assertIn(task["id"], result["error"])
+        self.assertEqual(len(self.store.leads()), 1)
+        self.panel.handle({"type": "remove_lead", "lead": lead["id"], "tasks": "keep"})
+        self.assertEqual(self.results()[-1], {"type": "result", "action": "remove_lead", "ok": True, "error": None})
+        state = self.sent[-1]
+        self.assertEqual((state["type"], state["leads"]), ("state", []))
+        self.assertEqual([(t["id"], t["lead"], t["lead_name"]) for t in state["tasks"]], [(task["id"], None, None)])
+        self.assertIsNone(self.panel.operation)
+        self.panel.handle({"type": "remove_lead", "lead": lead["id"]})
+        self.assertIn("no lead", self.results()[-1]["error"])
+        self.panel.handle({"type": "remove_lead", "lead": lead["id"], "tasks": "all"})
+        self.assertFalse(self.results()[-1]["ok"])
+
+    def test_a_lead_is_not_removed_while_another_action_runs(self):
+        lead = self.store.new_lead("Billing")
+        self.panel.handle({"type": "open_lead", "lead": lead["id"]})
+        self.panel.handle({"type": "remove_lead", "lead": lead["id"]})
+        self.assertEqual(self.results()[-1]["error"], "another action is still running")
+        self.assertEqual(len(self.store.leads()), 1)

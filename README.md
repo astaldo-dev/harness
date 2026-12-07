@@ -41,6 +41,7 @@ harness task new "Retry failed charges" --lead <lead> --repo ~/code/billing
 harness task phase <task> working  # its worker starts in the background
 harness attach <task>              # its worker's session in this terminal
 harness status
+harness lead remove <lead> --tasks keep  # or delete: its tasks go too
 ```
 
 ## Agents

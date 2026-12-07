@@ -134,6 +134,19 @@ header .spacer { flex: 1; }
 #leads { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 12px; }
 .lead { display: inline-flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
 .lead button { border-radius: 999px; padding: 1px 10px; font-size: 12px; }
+.lead button.remove { padding: 1px 7px; color: var(--muted); background: transparent; border-color: transparent; }
+.lead button.remove:hover { color: var(--blocked); border-color: var(--line-strong); }
+#remove-lead { display: grid; gap: 8px; margin: 0 16px 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); }
+#remove-lead[hidden] { display: none; }
+#remove-lead .what { font-weight: 600; overflow-wrap: anywhere; }
+#remove-lead .what span { color: var(--muted); font-weight: 400; }
+#remove-lead fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+#remove-lead label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+#remove-lead input[type="radio"] { margin: 0; padding: 0; accent-color: var(--accent); }
+#remove-lead .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+#remove-lead .problem { margin: 0; color: var(--blocked); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#remove-lead .problem[hidden] { display: none; }
+button.danger { background: var(--blocked); color: var(--bg); border-color: transparent; font-weight: 500; }
 #board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 0 16px 16px; }
 .column { display: flex; flex-direction: column; min-height: 0; background: var(--inset); border: 1px solid var(--line); border-radius: var(--radius-panel); }
 .column h2 { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 10px 12px 6px; font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
@@ -176,6 +189,18 @@ header .spacer { flex: 1; }
     <button type="button" id="lead-cancel">Cancel</button>
   </form>
   <div id="leads"></div>
+  <form id="remove-lead" hidden>
+    <div class="what" id="remove-lead-what"></div>
+    <fieldset>
+      <label><input type="radio" name="remove-tasks" value="keep" checked> Keep its tasks without a lead</label>
+      <label><input type="radio" name="remove-tasks" value="delete"> Delete its tasks too</label>
+    </fieldset>
+    <p class="problem" id="remove-lead-error" hidden></p>
+    <div class="buttons">
+      <button type="submit" class="danger" id="remove-lead-confirm">Remove lead</button>
+      <button type="button" id="remove-lead-cancel">Cancel</button>
+    </div>
+  </form>
   <main id="board"></main>
   <section id="done" hidden></section>
 </div>
@@ -200,6 +225,21 @@ function boardOf(state) {
   }))
   return { columns, done: tasks.filter((t) => t.phase === 'done'), open: tasks.filter((t) => t.phase !== 'done').length }
 }
+
+// What removing a lead touches: its name, how many tasks it has and how many of them are not done; null when the lead
+// is gone.
+function removalOf(state, leadId) {
+  const leads = state && Array.isArray(state.leads) ? state.leads : []
+  const lead = leads.find((l) => l.id === leadId)
+  if (!lead) return null
+  const tasks = (state && Array.isArray(state.tasks) ? state.tasks : []).filter((t) => t.lead === leadId)
+  return { id: lead.id, name: lead.name, tasks: tasks.length, open: tasks.filter((t) => t.phase !== 'done').length }
+}
+
+function removalText(removal) {
+  const tasks = removal.tasks === 1 ? '1 task' : `${removal.tasks} tasks`
+  return removal.tasks ? `${tasks}, ${removal.open} not done` : 'no tasks'
+}
 </script>
 
 <script>
@@ -207,6 +247,8 @@ const $ = (id) => document.getElementById(id)
 let current = null
 let showDone = false
 let folder = null
+let removing = null // the id of the lead the form `remove-lead` is about
+let removeSent = false
 
 function el(tag, className, text) {
   const node = document.createElement(tag)
@@ -261,8 +303,15 @@ function render() {
     open.title = lead.dir ? `${lead.name} in ${lead.dir}` : lead.name
     open.addEventListener('click', () => send({ type: 'open_lead', lead: lead.id }))
     chip.append(open)
+    const remove = el('button', 'remove', '×')
+    remove.type = 'button'
+    remove.title = 'Remove lead'
+    remove.setAttribute('aria-label', `Remove lead ${lead.name}`)
+    remove.addEventListener('click', () => openRemoval(lead.id))
+    chip.append(remove)
     return chip
   }))
+  renderRemoval()
   $('board').replaceChildren(...board.columns.map((column) => {
     const node = el('section', 'column')
     const head = el('h2', null, column.title)
@@ -278,6 +327,52 @@ function render() {
   list.append(...board.done.map((task) => el('li', null, `${task.title} · ${task.id}`)))
   $('done').replaceChildren(el('h2', 'count', `Done (${board.done.length})`), list)
 }
+
+function removalError(text) {
+  $('remove-lead-error').textContent = text || ''
+  $('remove-lead-error').hidden = !text
+}
+
+function closeRemoval() {
+  removing = null
+  removeSent = false
+  $('remove-lead').hidden = true
+  removalError(null)
+}
+
+function openRemoval(leadId) {
+  removing = leadId
+  removeSent = false
+  removalError(null)
+  $('remove-lead').querySelector('input[value="keep"]').checked = true
+  $('remove-lead').hidden = false
+  renderRemoval()
+  $('remove-lead-cancel').focus()
+}
+
+function renderRemoval() {
+  if (removing === null) return
+  const removal = removalOf(current, removing)
+  if (!removal) {
+    // Gone meanwhile, by this form or elsewhere.
+    closeRemoval()
+    return
+  }
+  const what = $('remove-lead-what')
+  what.replaceChildren(`Remove ${removal.name}`, el('span', null, ` · ${removalText(removal)}`))
+  $('remove-lead-confirm').disabled = removeSent
+}
+
+$('remove-lead-cancel').addEventListener('click', closeRemoval)
+$('remove-lead').addEventListener('submit', (event) => {
+  event.preventDefault()
+  if (removing === null || removeSent) return
+  const choice = $('remove-lead').querySelector('input[name="remove-tasks"]:checked')
+  removeSent = true
+  removalError(null)
+  $('remove-lead-confirm').disabled = true
+  send({ type: 'remove_lead', lead: removing, tasks: choice ? choice.value : 'keep' })
+})
 
 $('done-toggle').addEventListener('click', () => {
   showDone = !showDone
@@ -312,7 +407,14 @@ panesmith.backend.onMessage((message) => {
     current = message
     render()
   } else if (message.type === 'result') {
-    if (!message.ok) showError(message.error)
+    if (message.action === 'remove_lead' && removing !== null && removeSent) {
+      if (message.ok) closeRemoval()
+      else {
+        removeSent = false
+        removalError(message.error)
+        renderRemoval()
+      }
+    } else if (!message.ok) showError(message.error)
   } else if (message.type === 'error') {
     showError(message.error)
   }
