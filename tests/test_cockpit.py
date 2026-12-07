@@ -85,17 +85,18 @@ class CockpitTest(TempCase):
         sent = []
         cockpit = cockpit_main.Cockpit(sent.append, Sink(), lead["id"], store=self.store)
         runs = lambda: [m["panesmith"] for m in sent if "panesmith" in m and m["panesmith"]["op"] in ("run", "show")]
-        # No terminal waits: a new one named lead, in the lead's folder.
+        # No terminal waits: a new one named by the lead's id, in the lead's folder.
         cockpit.start_lead()
         self.assertEqual(runs()[-1] | {"id": None}, {"id": None, "op": "run", "command": "lead", "args": {"lead": lead["id"]},
-                                                     "name": "lead", "dir": str(self.base)})
+                                                     "name": lead["id"], "dir": str(self.base)})
         cockpit.answer({"id": runs()[-1]["id"], "ok": True, "terminal": "t4"})
         self.assertEqual(sent[-1], {"type": "lead_started", "ok": True, "error": None})
-        # A terminal named lead in this layout where only a shell waits: there; one busy or elsewhere is not taken.
+        # A terminal of the lead in this layout where only a shell waits: there; one busy or elsewhere is not taken.
+        # Layouts opened before the terminal had the lead's id named it lead.
         cockpit.ask()
         cockpit.answer({"id": cockpit.asked, "ok": True, "terminals": [
             {"id": "t1", "name": "lead", "here": False, "idle": True},
-            {"id": "t2", "name": "lead", "here": True, "idle": False},
+            {"id": "t2", "name": lead["id"], "here": True, "idle": False},
             {"id": "t3", "name": "lead", "here": True, "idle": True},
         ]})
         cockpit.start_lead()

@@ -109,12 +109,12 @@ class Cockpit:
             return
         here = [t for t in self.terminals if t.get("here") is True and t.get("idle") is True]
         chosen = next((t for t in here if t.get("id") == self.lead_terminal), None) or next(
-            (t for t in here if t.get("name") == "lead"), None)
+            (t for t in here if t.get("name") in (self.lead, "lead")), None)
         run = {"id": self.starting, "op": "run", "command": "lead", "args": {"lead": self.lead}}
         if chosen is not None:
             run["terminal"] = chosen["id"]
         else:
-            run["name"] = "lead"
+            run["name"] = self.lead
             try:
                 folder = self.store.lead(self.lead).get("dir")
             except HarnessError:

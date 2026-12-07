@@ -574,7 +574,8 @@ def terminal_name(role, task):
 
 def lead_tiles(lead):
     """The layout of a lead: its terminal on the left (a bit over a third), its cockpit on the right."""
-    terminal = {"terminal": {"name": "lead", "dir": lead.get("dir"), "run": "lead", "args": {"lead": lead["id"]}}}
+    # Named by the lead's id: Panesmith keeps the names of terminals unique, so the terminals of two leads differ.
+    terminal = {"terminal": {"name": lead["id"], "dir": lead.get("dir"), "run": "lead", "args": {"lead": lead["id"]}}}
     cockpit = {"window": {"app": "lead-cockpit", "params": {"lead": lead["id"]}, "title": f"{lead['name']} · cockpit"}}
     if not lead.get("dir"):
         del terminal["terminal"]["dir"]

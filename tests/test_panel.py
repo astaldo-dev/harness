@@ -34,7 +34,7 @@ class PanelTest(TempCase):
         self.assertEqual((asked["op"], asked["name"], asked["show"]), ("open-layout", "Billing", True))
         [lead] = self.store.leads()
         terminal, cockpit = asked["tiles"]["row"]
-        self.assertEqual(terminal["terminal"], {"name": "lead", "dir": str(self.base), "run": "lead", "args": {"lead": lead["id"]}})
+        self.assertEqual(terminal["terminal"], {"name": lead["id"], "dir": str(self.base), "run": "lead", "args": {"lead": lead["id"]}})
         self.assertEqual(cockpit["window"]["app"], "lead-cockpit")
         self.assertEqual(cockpit["window"]["params"], {"lead": lead["id"]})
         self.reply(ok=True, layout="uid-1")
