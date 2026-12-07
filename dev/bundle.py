@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # The modules of each app's backend, `package.module`, in the order they load; the last one has `main(argv, script)`.
 APPS = {
     "cockpit": ("harness.store", "harness.sessions", "cockpit.files", "cockpit.git", "cockpit.main"),
-    "panel": ("harness.store", "harness.sessions", "panel.main"),
+    "panel": ("harness.store", "harness.sessions", "harness.agents", "harness.background", "harness.tasks", "panel.main"),
     "notes": ("harness.store", "harness.sessions", "notes.main"),
 }
 
@@ -38,6 +38,7 @@ def load():
             sys.modules[package_name] = package
         module = types.ModuleType(name)
         module.__file__ = __file__
+        module.__package__ = package_name
         sys.modules[name] = module
         setattr(package, module_name, module)
         exec(compile(source, name.replace(".", "/") + ".py", "exec"), module.__dict__)

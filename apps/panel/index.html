@@ -21,7 +21,7 @@
   --spec: #b45309;
   --approved: #52525b;
   --implement: #0a6fc2;
-  --review: #0a6fc2;
+  --delivery: #0a6fc2;
   --verify: #0a6fc2;
   --ready: #047857;
   --pr: #7c3aed;
@@ -50,7 +50,7 @@
     --spec: #fbbf24;
     --approved: #a1a1aa;
     --implement: #7cc4ff;
-    --review: #7cc4ff;
+    --delivery: #7cc4ff;
     --verify: #7cc4ff;
     --ready: #6ee7b7;
     --pr: #c4b5fd;
@@ -79,7 +79,7 @@ h1, h2 { font: inherit; font-weight: 600; margin: 0; }
 [data-phase="spec"] { --phase: var(--spec); }
 [data-phase="approved"] { --phase: var(--approved); }
 [data-phase="implement"] { --phase: var(--implement); }
-[data-phase="review"] { --phase: var(--review); }
+[data-phase="delivery"] { --phase: var(--delivery); }
 [data-phase="verify"] { --phase: var(--verify); }
 [data-phase="ready"] { --phase: var(--ready); }
 [data-phase="pr"] { --phase: var(--pr); }
@@ -164,6 +164,18 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
 .card .meta { color: var(--faint); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .card .note { color: var(--muted); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .card.owner .note { color: var(--blocked); }
+.card.approved { border-color: color-mix(in srgb, var(--ready) 60%, var(--line)); }
+.card.approved .note { color: var(--muted); }
+.card .delivery { font: 500 10.5px var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--delivery); }
+.card.approved .delivery { color: var(--ready); }
+.card .iteration { color: var(--delivery); }
+.card .iterate { display: grid; gap: 6px; }
+.card .iterate label { font-size: 12px; color: var(--muted); }
+.card .iterate textarea { font: inherit; font-size: 13px; color: var(--text); background: var(--control); border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 8px; min-height: 64px; resize: vertical; }
+.card .iterate .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.card .iterate .buttons button { font-size: 12px; padding: 2px 10px; }
+.card .iterate .problem { margin: 0; color: var(--blocked); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.card .iterate .problem[hidden] { display: none; }
 .card .roles { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .state { display: inline-flex; align-items: center; gap: 5px; font: 500 10.5px var(--mono); letter-spacing: .05em; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--tone) 12%, transparent); color: var(--tone); --tone: var(--muted); }
 .state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
@@ -209,16 +221,41 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
 
 <script id="model">
 // The model of the panel: pure functions of the backend's `state`.
-const COLUMNS = [['spec', 'Spec'], ['working', 'Working'], ['review', 'Review'], ['done', 'Done']]
+const COLUMNS = [['spec', 'Spec'], ['working', 'Working'], ['delivery', 'Delivery'], ['done', 'Done']]
+// What the owner writes for another iteration: at most this many characters (the harness's limit of a note).
+const MAX_NOTE = 2000
 // How long a done task shows: the choices of the Done column; `null` is all of them.
 const DONE_DAYS = [1, 7, 30, 90, null]
 const DAY_MS = 24 * 60 * 60 * 1000
 const STATE_LABELS = { working: 'working', idle: 'waiting for input', waiting: 'waiting for permission', ended: 'ended' }
 
-// A task's card offers nothing to press: the owner talks to the lead, the workers and reviewers work in the
-// background and start by themselves when the task moves on.
-function actionsOf() {
-  return []
+// What a task's card offers to press. Workers and reviewers start by themselves when the task moves on; a task in
+// Delivery that its reviewer approved waits for the owner: Done closes it, Another iteration asks its worker for more.
+function actionsOf(task) {
+  if (!task || task.phase !== 'delivery' || task.approved !== true) return []
+  return [{ kind: 'task_done', label: 'Done' }, { kind: 'iterate', label: 'Another iteration' }]
+}
+
+// Where a task in Delivery is: approved and waiting for the owner, or with its reviewer. `null` in another phase.
+function deliveryOf(task) {
+  if (!task || task.phase !== 'delivery') return null
+  if (task.approved === true) return { label: 'Approved · waits for you', waits: true }
+  const reviewer = task.roles && task.roles.reviewer
+  const running = reviewer && reviewer.state && reviewer.state !== 'ended'
+  return { label: running ? 'The reviewer checks it' : 'Waits for its reviewer', waits: false }
+}
+
+// The iteration a card names: from the second one on, `iteration 2`; else null.
+function iterationLabel(task) {
+  return task && Number.isInteger(task.iteration) && task.iteration > 1 ? `iteration ${task.iteration}` : null
+}
+
+// What the owner wrote for another iteration: the trimmed text, or why it cannot go.
+function iterationNote(text) {
+  const note = typeof text === 'string' ? text.trim() : ''
+  if (!note) return { ok: false, error: 'Say what to do.' }
+  if (note.length > MAX_NOTE) return { ok: false, error: `At most ${MAX_NOTE} characters.` }
+  return { ok: true, note }
 }
 
 // The tasks by column: in the open ones a task for the owner first, in Done the latest done first. The backend sends
@@ -281,6 +318,9 @@ let current = null
 let folder = null
 let removing = null // the id of the lead the form `remove-lead` is about
 let removeSent = false
+// The form of another iteration: one at a time, kept between renders (the cards are drawn anew).
+let iterating = null // { task, sent }
+const iterateForm = buildIterateForm()
 
 function el(tag, className, text) {
   const node = document.createElement(tag)
@@ -299,10 +339,15 @@ function send(message) {
 }
 
 function card(task) {
-  const node = el('div', `card${task.needs_owner ? ' owner' : ''}`)
+  const delivery = deliveryOf(task)
+  const node = el('div', `card${delivery && delivery.waits ? ' approved' : task.needs_owner ? ' owner' : ''}`)
   node.dataset.task = task.id
   node.append(el('div', 'title', task.title))
-  node.append(el('div', 'meta', [task.id, task.lead_name, task.branch].filter(Boolean).join(' · ')))
+  const meta = el('div', 'meta', [task.id, task.lead_name, task.branch].filter(Boolean).join(' · '))
+  const iteration = iterationLabel(task)
+  if (iteration) meta.append(' · ', el('span', 'iteration', iteration))
+  node.append(meta)
+  if (delivery) node.append(el('div', 'delivery', delivery.label))
   if (task.phase === 'done') {
     const when = el('div', 'when', doneAgo(task.done_at, Date.now()))
     if (typeof task.done_at === 'number' && task.done_at) when.title = new Date(task.done_at).toLocaleString()
@@ -315,19 +360,87 @@ function card(task) {
     roles.append(el('span', `state ${session.state}`, `${role} · ${session.state === 'waiting' && session.waiting ? `waiting: ${session.waiting}` : label}`))
   }
   if (roles.childElementCount) node.append(roles)
-  const actions = el('div', 'actions')
-  for (const action of actionsOf(task)) {
-    const button = el('button', null, action.label)
-    button.type = 'button'
-    button.addEventListener('click', () => send({ type: action.kind, task: task.id, role: action.role }))
-    actions.append(button)
+  const offered = actionsOf(task)
+  if (offered.length && iterating && iterating.task === task.id) {
+    node.append(iterateForm)
+  } else if (offered.length) {
+    const actions = el('div', 'actions')
+    for (const action of offered) {
+      const button = el('button', action.kind === 'task_done' ? 'primary' : null, action.label)
+      button.type = 'button'
+      button.addEventListener('click', () => {
+        if (action.kind === 'iterate') openIterate(task.id)
+        else send({ type: action.kind, task: task.id })
+      })
+      actions.append(button)
+    }
+    node.append(actions)
   }
-  if (actions.childElementCount) node.append(actions)
   return node
+}
+
+function buildIterateForm() {
+  const form = el('form', 'iterate')
+  const label = el('label', null, 'What to do')
+  const text = el('textarea')
+  text.required = true
+  text.maxLength = MAX_NOTE
+  text.id = 'iterate-note'
+  label.htmlFor = text.id
+  const problem = el('p', 'problem')
+  problem.hidden = true
+  const buttons = el('div', 'buttons')
+  const start = el('button', 'primary', 'Start')
+  start.type = 'submit'
+  const cancel = el('button', null, 'Cancel')
+  cancel.type = 'button'
+  cancel.addEventListener('click', closeIterate)
+  buttons.append(start, cancel)
+  form.append(label, text, problem, buttons)
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    if (!iterating || iterating.sent) return
+    const checked = iterationNote(text.value)
+    if (!checked.ok) {
+      iterateError(checked.error)
+      return
+    }
+    iterating.sent = true
+    start.disabled = true
+    iterateError(null)
+    send({ type: 'task_iterate', task: iterating.task, note: checked.note })
+  })
+  form.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeIterate() })
+  return form
+}
+
+function iterateError(text) {
+  const problem = iterateForm.querySelector('.problem')
+  problem.textContent = text || ''
+  problem.hidden = !text
+}
+
+function openIterate(taskId) {
+  iterating = { task: taskId, sent: false }
+  iterateForm.querySelector('textarea').value = ''
+  iterateForm.querySelector('button[type="submit"]').disabled = false
+  iterateError(null)
+  render()
+  iterateForm.querySelector('textarea').focus()
+}
+
+function closeIterate() {
+  iterating = null
+  render()
 }
 
 function render() {
   if (!current) return
+  // The cards are drawn anew: the form of another iteration moves into the new one and keeps its focus.
+  const text = iterateForm.querySelector('textarea')
+  const focused = document.activeElement === text
+  const [from, to] = [text.selectionStart, text.selectionEnd]
+  if (iterating && !actionsOf((current.tasks || []).find((t) => t.id === iterating.task)).length) iterating = null
   showError(current.error)
   const board = boardOf(current)
   $('count').textContent = `${board.open} open · ${board.done} done`
@@ -362,6 +475,10 @@ function render() {
     node.append(head, cards)
     return node
   }))
+  if (focused && text.isConnected) {
+    text.focus()
+    text.setSelectionRange(from, to)
+  }
 }
 
 // The window of done tasks, in the head of the Done column: one select, kept between renders.
@@ -467,7 +584,14 @@ panesmith.backend.onMessage((message) => {
     current = message
     render()
   } else if (message.type === 'result') {
-    if (message.action === 'remove_lead' && removing !== null && removeSent) {
+    if (message.action === 'task_iterate' && iterating && iterating.sent && message.task === iterating.task) {
+      if (message.ok) closeIterate()
+      else {
+        iterating.sent = false
+        iterateForm.querySelector('button[type="submit"]').disabled = false
+        iterateError(message.error)
+      }
+    } else if (message.action === 'remove_lead' && removing !== null && removeSent) {
       if (message.ok) closeRemoval()
       else {
         removeSent = false

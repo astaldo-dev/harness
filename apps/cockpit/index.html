@@ -23,7 +23,7 @@
   --spec: #b45309;
   --approved: #52525b;
   --implement: #0a6fc2;
-  --review: #0a6fc2;
+  --delivery: #0a6fc2;
   --verify: #0a6fc2;
   --ready: #047857;
   --pr: #7c3aed;
@@ -52,7 +52,7 @@
     --spec: #fbbf24;
     --approved: #a1a1aa;
     --implement: #7cc4ff;
-    --review: #7cc4ff;
+    --delivery: #7cc4ff;
     --verify: #7cc4ff;
     --ready: #6ee7b7;
     --pr: #c4b5fd;
@@ -81,7 +81,7 @@ h1, h2 { font: inherit; font-weight: 600; margin: 0; }
 [data-phase="spec"] { --phase: var(--spec); }
 [data-phase="approved"] { --phase: var(--approved); }
 [data-phase="implement"] { --phase: var(--implement); }
-[data-phase="review"] { --phase: var(--review); }
+[data-phase="delivery"] { --phase: var(--delivery); }
 [data-phase="verify"] { --phase: var(--verify); }
 [data-phase="ready"] { --phase: var(--ready); }
 [data-phase="pr"] { --phase: var(--pr); }
@@ -569,7 +569,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
     <span class="key"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>subagent · its running subagents to its right</span>
     <span class="key"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5 14.5 8 8 14.5 1.5 8Z" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>workflow + its agents</span>
     <span class="key"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>+N finished = subagents and workflows that ended</span>
-    <span class="key"><svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>task: its phase, title and note; ⚑ = waits for you</span>
+    <span class="key"><svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>task: its phase (spec, working, delivery, done), title and note; ⚑ = waits for you: a question, or approved in delivery</span>
     <span class="key">an ended session is only its node · ⚑ = waits for your permission</span>
     <span class="key">color = state · click a session = show its terminal</span>
     <span class="key">wheel = zoom · drag = pan · double-click = fit</span>
@@ -690,7 +690,7 @@ function nodeRadius(node) {
   return BASE_RADIUS[node.shape]
 }
 
-const PHASE_LABELS = { spec: 'spec', working: 'working', review: 'review', done: 'done' }
+const PHASE_LABELS = { spec: 'spec', working: 'working', delivery: 'delivery', done: 'done' }
 
 // The children of each agent of a session: `Map(parent id → [agents])`, an unknown parent is the session.
 function childrenOf(session) {
@@ -793,7 +793,7 @@ function harnessGraph(state) {
       note: task.note ?? null, needsOwner: !isDone && task.needs_owner === true, branch: task.branch ?? null, worktree: task.worktree ?? null,
       done: isDone, doneAt: isDone ? doneAt(task) || null : null,
       state: isDone ? 'ended' : task.needs_owner === true ? 'waiting' : working ? 'running' : 'ended',
-      stateLabel: `${PHASE_LABELS[task.phase] ?? task.phase ?? '–'}${!isDone && task.needs_owner === true ? ' · ⚑' : ''}`,
+      stateLabel: `${PHASE_LABELS[task.phase] ?? task.phase ?? '–'}${Number.isInteger(task.iteration) && task.iteration > 1 ? ` · iteration ${task.iteration}` : ''}${task.phase === 'delivery' && task.approved === true ? ' · approved' : ''}${!isDone && task.needs_owner === true ? ' · ⚑' : ''}`,
       block: block.id, seed: seedOf(block.root),
     })
     for (const session of roles) {

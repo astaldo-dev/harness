@@ -19,7 +19,17 @@ in the background, where nobody talks to them.
 - Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:
   answer what you can (`harness task phase <task> working --note "<answer>"`
   starts its worker again) and bring the owner what only they decide.
-- Tell the owner what came of each task when it is done.
+- A task in `delivery` marked ⚑ was approved by its reviewer and waits for
+  the owner. Tell them what came of it, and close it
+  (`harness task phase <task> done`) only when they say so. When they want
+  more, give it to the worker as another iteration:
+  `harness task phase <task> working --note "<what to do>"` (add to the spec
+  when it changes what the task is to do). The worker goes on in the same
+  worktree and on the same branch; the reviewer checks it again.
+- When the owner wants to come back to a done task, open it again rather
+  than making a new task, unless they say otherwise:
+  `harness task reopen <task> --note "<what to do>"` (with
+  `--base <branch>` when its branch is gone and its base too).
 
 ## Notes from the owner
 

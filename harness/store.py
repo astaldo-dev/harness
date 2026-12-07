@@ -13,7 +13,14 @@ Everything lives under one folder, `state_dir()`:
   title, a body and a color; sent to a lead, it goes `draft` -> `waiting`
   -> `delivered` -> `resolved`.
 
-A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
+A task goes `spec` -> `working` -> `delivery` -> `done`. In `delivery` its reviewer checks the change: it sends the
+task back to `working` with what to fix, or approves it (`approved`), and then the task waits for the owner, who
+closes it (`done`) or asks for another iteration (`working` again, the same worktree and branch). A done task is
+opened again only by `reopen`. Each turn of the worker is an iteration (`iteration`, from 1); `note_from` says who
+sent the task back to `working` with its note (`reviewer` or `owner`), `request` what that iteration is to do. A
+task saved in `review`, the old name of `delivery`, reads as `delivery`.
+
+Writes are atomic
 (a temporary file renamed over the old one) and serialized by a lock on the
 state folder, so the windows, the agents and the owner can all use it.
 """
@@ -30,16 +37,22 @@ import shutil
 import time
 from pathlib import Path
 
-PHASES = ("spec", "working", "review", "done")
+PHASES = ("spec", "working", "delivery", "done")
 
 # What may follow each phase. `working` also goes back to `spec` when the
-# spec was wrong; `review` goes back to `working` with what to fix.
+# spec was wrong; `delivery` goes back to `working` with what to fix or what
+# the owner wants more. A done task goes on only by `Store.reopen`.
 NEXT = {
     "spec": {"working", "done"},
-    "working": {"review", "spec", "done"},
-    "review": {"working", "done"},
+    "working": {"delivery", "spec", "done"},
+    "delivery": {"working", "done"},
     "done": set(),
 }
+
+# The old names of phases: a task saved in one reads as the new one.
+OLD_PHASES = {"review": "delivery"}
+# Who sends a task back to `working` with a note.
+NOTE_FROM = ("reviewer", "owner")
 
 ROLES = ("lead", "worker", "reviewer")
 
@@ -98,6 +111,12 @@ def check_note(note: str | None) -> str | None:
     return note or None
 
 
+def iteration_of(task: dict) -> int:
+    """The iteration of the task's worker: 1 for a task saved before the harness counted them."""
+    value = task.get("iteration")
+    return value if type(value) is int and value > 0 else 1
+
+
 def check_done_days(days):
     """A window of done tasks: whole days from 1 to `MAX_DONE_DAYS`, or `None` for all of them."""
     if days is None:
@@ -143,6 +162,19 @@ def check_color(color: str | None) -> str:
     if color not in NOTE_COLORS:
         raise HarnessError(f"a note's color is one of {', '.join(NOTE_COLORS)}")
     return color
+
+
+def phase_name(phase):
+    """A phase by its name now: `review` is `delivery`."""
+    return OLD_PHASES.get(phase, phase)
+
+
+def read_task(path: Path) -> dict:
+    """A task as the harness has it now: one saved in an old phase is in its new one (saved so on the next write)."""
+    task = read_json(path)
+    if task.get("phase") in OLD_PHASES:
+        task["phase"] = OLD_PHASES[task["phase"]]
+    return task
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -222,14 +254,14 @@ class Store:
     def remove_lead(self, lead: str, tasks: str = "keep") -> dict:
         """Removes lead `lead`. Its tasks stay without a lead (`keep`) or go with it (`delete`: the folder of each task
         in the state, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
-        `review`, where a worker or a reviewer may run, and then nothing changes."""
+        `delivery`, where a worker or a reviewer may run, and then nothing changes."""
         if tasks not in ("keep", "delete"):
             raise HarnessError("the tasks of a removed lead are kept (keep) or deleted (delete)")
         with self.locked():
             self.lead(lead)
             own = [task for task in self.tasks() if task.get("lead") == lead]
             if tasks == "delete":
-                busy = [task["id"] for task in own if task.get("phase") in ("working", "review")]
+                busy = [task["id"] for task in own if task.get("phase") in ("working", "delivery")]
                 if busy:
                     raise HarnessError(
                         f"lead {lead} has tasks a worker or reviewer may work on ({', '.join(busy)}): "
@@ -261,7 +293,7 @@ class Store:
 
     def task(self, task: str) -> dict:
         try:
-            return read_json(self.task_dir(task) / "task.json")
+            return read_task(self.task_dir(task) / "task.json")
         except FileNotFoundError:
             raise HarnessError(f"no task {task} (harness task list shows them)") from None
 
@@ -269,7 +301,7 @@ class Store:
         found = []
         for path in sorted((self.root / "tasks").glob("*/task.json")):
             try:
-                found.append(read_json(path))
+                found.append(read_task(path))
             except HarnessError:
                 continue
         return sorted(found, key=lambda task: task.get("created", 0))
@@ -317,21 +349,83 @@ class Store:
             write_json(self.task_dir(task) / "task.json", record)
         return record
 
-    def set_phase(self, task: str, phase: str, note: str | None = None) -> dict:
+    def set_phase(self, task: str, phase: str, note: str | None = None, note_from: str | None = None) -> dict:
+        """Moves task `task` to `phase` with `note`. Into `working` it is an iteration: the first one from `spec`, a
+        new one from `delivery`, sent back by `note_from` (`reviewer` or `owner`, the owner when not said) with `note`,
+        what that iteration is to do. Any move takes the approval of the reviewer and the question for the owner."""
+        phase = phase_name(phase)
         if phase not in PHASES:
             raise HarnessError(f"a phase is one of {', '.join(PHASES)}")
+        if note_from is not None and note_from not in NOTE_FROM:
+            raise HarnessError(f"a note is from one of {', '.join(NOTE_FROM)}")
         note = check_note(note)
 
         def change(record: dict) -> None:
             current = record.get("phase")
+            if current == "done" and phase != "done":
+                raise HarnessError(f"task {task} is done; harness task reopen {task} --note \"<what to do>\" opens it "
+                                   "again")
             if phase != current and phase not in NEXT.get(current, set()):
                 allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
                 raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
             if phase == "done" and current != "done":
                 record["done_at"] = now()
+            if phase == "working":
+                if current == "delivery":
+                    record["iteration"] = iteration_of(record) + 1
+                    record["request"] = note
+                    record["note_from"] = note_from or "owner"
+                elif not record.get("iteration"):
+                    record["iteration"] = 1
+                if current == "working" and note:
+                    # An answer to the worker's question.
+                    record["note_from"] = note_from or "owner"
             record["phase"] = phase
             record["note"] = note
             record["needs_owner"] = False
+            record["approved"] = False
+            record.pop("reopened", None)
+
+        return self.update_task(task, change)
+
+    def approve(self, task: str, note: str | None = None) -> dict:
+        """The reviewer found the change of task `task` (in `delivery`) right: it waits for the owner, who closes it or
+        asks for another iteration. `note`: what the reviewer checked."""
+        note = check_note(note)
+        text = f"Reviewed: {note} Done, or another iteration?" if note else "Reviewed. Done, or another iteration?"
+        if len(text) > MAX_NOTE:
+            raise HarnessError(f"a note has at most {MAX_NOTE - len('Reviewed:  Done, or another iteration?')} characters")
+
+        def change(record: dict) -> None:
+            if record.get("phase") != "delivery":
+                raise HarnessError(f"task {task} is in {record.get('phase')}; only a task in delivery is approved")
+            record["approved"] = True
+            record["needs_owner"] = True
+            record["note"] = text
+
+        return self.update_task(task, change)
+
+    def reopen(self, task: str, note: str, base: str | None = None) -> dict:
+        """Done task `task` goes back to `working` as a new iteration, with what the owner wants (`note`); `base`, when
+        given, is its new base."""
+        note = check_note(note)
+        if not note:
+            raise HarnessError("say what the reopened task is to do: --note")
+
+        def change(record: dict) -> None:
+            if record.get("phase") != "done":
+                raise HarnessError(f"task {task} is in {record.get('phase')}; only a done task is reopened")
+            record["phase"] = "working"
+            record["iteration"] = iteration_of(record) + 1
+            record["note"] = note
+            record["request"] = note
+            record["note_from"] = "owner"
+            record["needs_owner"] = False
+            record["approved"] = False
+            record["reopened"] = True
+            record.pop("done_at", None)
+            if base is not None:
+                record["base"] = base
 
         return self.update_task(task, change)
 

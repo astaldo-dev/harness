@@ -1,5 +1,5 @@
 """Workers and reviewers in the background: when a task moves to `working`, its worker starts; when it moves to
-`review`, its reviewer starts. They work on their own, in the agent's background sessions; the owner attaches to one
+`delivery`, its reviewer starts. They work on their own, in the agent's background sessions; the owner attaches to one
 when they want to see it (`harness attach <task>`). `HARNESS_NO_AUTOSTART` turns this off (tests, or an owner who
 starts roles themselves with `harness run`)."""
 

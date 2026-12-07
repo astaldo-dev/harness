@@ -36,6 +36,18 @@ class CockpitTest(TempCase):
         (project / f"{session}.jsonl").write_text("")
         return project / session
 
+    def test_a_task_in_delivery_says_its_iteration_and_whether_it_is_approved(self):
+        lead = self.store.new_lead("Billing", str(self.base))
+        task = self.store.new_task("Retry", lead["id"])["id"]
+        self.store.set_phase(task, "working")
+        self.store.set_phase(task, "delivery")
+        self.store.set_phase(task, "working", "the CHF test fails", "reviewer")
+        self.store.set_phase(task, "delivery")
+        self.store.approve(task)
+        cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), lead["id"], store=self.store)
+        [shown] = cockpit.build([])["tasks"]
+        self.assertEqual((shown["phase"], shown["approved"], shown["needs_owner"], shown["iteration"]), ("delivery", True, True, 2))
+
     def test_the_lead_its_open_tasks_and_the_sessions_of_their_roles(self):
         lead = self.store.new_lead("Billing", str(self.base))
         open_task = self.store.new_task("Retry", lead["id"])
