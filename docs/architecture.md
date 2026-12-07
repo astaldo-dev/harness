@@ -158,4 +158,7 @@ the lead (`harness run lead`), and its cockpit: its agents, files and git.
 A new task's folder is in Files at once and its `spec.md` opens there.
 The cockpit shows its lead's done tasks within the window too, muted and
 without sessions; their folders are not in Files.
-Notes, a window of its own, is the board of the owner's notes for the leads.
+Notes, a window of its own, is the board of the owner's notes for the leads;
+it shows the resolved ones too until the owner hides them. The layout the
+harness starts with (`layouts/harness.json`, Control panel) has the panel on
+the left and Notes on the right, three to one.

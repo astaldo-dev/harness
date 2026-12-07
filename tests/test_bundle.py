@@ -24,3 +24,17 @@ class Bundle(unittest.TestCase):
                 )
                 if annotated:
                     self.assertIn("from __future__ import annotations", source)
+
+
+class StartLayout(unittest.TestCase):
+    def test_the_control_panel_layout_has_the_panel_and_notes_side_by_side_three_to_one(self):
+        import json
+
+        manifest = json.loads((ROOT / "panesmith-harness.json").read_text(encoding="utf-8"))
+        layout = json.loads((ROOT / manifest["start"]).read_text(encoding="utf-8"))
+        self.assertEqual(layout["name"], "Control panel")
+        row = layout["tiles"]["row"]
+        self.assertEqual([tile["window"]["app"] for tile in row], ["harness-panel", "harness-notes"])
+        self.assertAlmostEqual(row[0]["share"] / row[1]["share"], 3)
+        apps = {json.loads((ROOT / path / "panesmith-app.json").read_text(encoding="utf-8"))["name"] for path in manifest["apps"]}
+        self.assertLessEqual({tile["window"]["app"] for tile in row}, apps)

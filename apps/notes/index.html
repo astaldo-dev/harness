@@ -170,7 +170,7 @@ header .spacer { flex: 1; }
     <h1>Notes</h1>
     <span class="count" id="count"></span>
     <span class="spacer"></span>
-    <button type="button" id="resolved-toggle" aria-pressed="false">Show resolved</button>
+    <button type="button" id="resolved-toggle" aria-pressed="true">Show resolved</button>
     <button type="button" class="primary" id="new-note">New note</button>
   </header>
   <main id="board"></main>
@@ -263,7 +263,7 @@ function keyAction(event) {
 <script>
 const $ = (id) => document.getElementById(id)
 let current = null
-let showResolved = false
+let showResolved = true
 let editing = null // {id: note id or null for a new note, node}
 let sending = null // {id, node}
 let armed = null // {id, timer}: the note whose Delete waits for its second click
