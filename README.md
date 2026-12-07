@@ -4,8 +4,8 @@ The harness of [Panesmith](https://astaldo.dev): a way of working with
 coding agents in which a **lead** plans with you, **workers** do one task
 each in a worktree of its own, and a **reviewer** checks every change
 before it is done. You see all of it in Panesmith: the control panel of
-the tasks, the cockpit of each lead with its agents, files and git, and
-the terminals the agents run in.
+the tasks, the cockpit of each lead with its agents, files and git, the
+notes you send the leads, and the terminals the agents run in.
 
 The harness runs only in Panesmith. Panesmith installs it and keeps it up
 to date in **Settings → Harness**; there you can also stop following this
@@ -51,6 +51,27 @@ harness settings done-days 7       # done tasks show for 7 days (all: every one)
 harness lead remove <lead> --tasks keep  # or delete: its tasks go too
 ```
 
+## Notes
+
+The **Notes** window is a board of notes you stick for yourself: a title, a
+body and a color each. Send one to a lead, with an extra description if you
+like, and the lead takes it as your request: it goes through it with you and
+makes tasks of it. The note stays on the board and shows where it is:
+*Draft*, *Waiting for* the lead, *With* the lead, *Resolved by* the lead.
+
+A lead that runs waits for its notes in the background
+(`harness note wait`), so a note wakes it up. A lead that does not run is
+started in its terminal (or a new one in its folder) and gets the note
+first thing. Removing a lead puts its notes back as drafts.
+
+```
+harness note new "Retry failed charges" --body "Twice, a day apart" --color pink
+harness note send <note> --lead <lead> --extra "Ask about CHF first"
+harness note list [--lead <lead>]
+harness note inbox <lead>          # what waits for the lead, now delivered
+harness note done <note> --result "Two tasks"
+```
+
 ## Agents
 
 The roles are plain Markdown, the same for every agent; an adapter in
@@ -71,6 +92,7 @@ the roles the agents of a plugin (`harness@panesmith-harness`).
 - `apps/cockpit`: the cockpit of a lead, with a button that starts the lead again (in a terminal of its layout
   where only a shell waits, else in a new one) or shows it while it runs: its agents graph (the lead's lane, then a tile per open task with the sessions
   of its roles under it, then a muted tile per task done within the window), Files (with each task's folder and its spec from the start) and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
+- `apps/notes`: Notes, the owner's notes for the leads; sending one to a lead that does not run starts it.
 - `bin/harness`: the command line.
 - `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
   the commands (`cli.py`).

@@ -253,6 +253,69 @@ class CliTest(unittest.TestCase):
             self.assertIn(task, self.harness("task", "list")[1])
             self.assertIn(task, self.harness("status")[1])
 
+    def test_notes_are_made_sent_delivered_and_resolved_from_the_command_line(self):
+        _, lead, _ = self.harness("lead", "new", "Billing")
+        code, note, _ = self.harness("note", "new", "Retry charges", "--body", "Twice\nthen stop", "--color", "green")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.harness("note", "list")[1], f"{note}\tdraft\t-\tRetry charges")
+        self.assertIn("No note waits", self.harness("note", "inbox", lead)[1])
+        code, out, _ = self.harness("note", "send", note, "--lead", lead, "--extra", "Ask about CHF")
+        self.assertEqual((code, out), (0, f"{note}\twaiting\t{lead}\tRetry charges"))
+        self.assertEqual(json.loads(self.harness("note", "list", "--lead", lead, "--json")[1])[0]["id"], note)
+        self.assertEqual(self.harness("note", "list", "--lead", "lead-other")[1], "")
+        code, out, _ = self.harness("note", "inbox", lead)
+        self.assertEqual(code, 0)
+        for part in ("Retry charges", note, "Twice\nthen stop", "Ask about CHF", "harness note done"):
+            self.assertIn(part, out)
+        self.assertEqual(json.loads(self.harness("note", "show", note)[1])["state"], "delivered")
+        self.assertIn("No note waits", self.harness("note", "inbox", lead)[1])
+        code, out, _ = self.harness("note", "done", note, "--result", "Two tasks")
+        self.assertEqual((code, out), (0, f"{note}\tresolved\t{lead}\tRetry charges"))
+        self.assertEqual(json.loads(self.harness("note", "show", note)[1])["result"], "Two tasks")
+        self.assertEqual(self.harness("note", "remove", note)[0], 0)
+        code, _, err = self.harness("note", "show", note)
+        self.assertEqual(code, 1)
+        self.assertIn(f"no note {note}", err)
+        self.assertEqual(self.harness("note", "new", " ")[0], 1)
+        self.assertEqual(self.harness("note", "send", "note-00000000", "--lead", lead)[0], 1)
+        self.assertEqual(self.harness("note", "inbox", "lead-none")[0], 1)
+
+    def test_waiting_for_a_note_ends_when_one_comes(self):
+        _, lead, _ = self.harness("lead", "new", "Billing")
+        _, note, _ = self.harness("note", "new", "Look at this")
+        looks = []
+
+        def sleep(_):
+            looks.append(1)
+            if len(looks) == 2:
+                Store().send_note(note, lead)
+
+        with mock.patch("time.sleep", side_effect=sleep) as slept:
+            code, out, _ = self.harness("note", "wait", lead)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(looks), 2)
+        self.assertEqual(slept.call_args.args[0], cli.WAIT_S)
+        self.assertIn("Look at this", out)
+        self.assertEqual(json.loads(self.harness("note", "show", note)[1])["state"], "delivered")
+        # One that waits already: at once.
+        self.harness("note", "send", note, "--lead", lead)
+        with mock.patch("time.sleep") as slept:
+            self.assertEqual(self.harness("note", "wait", lead)[0], 0)
+        slept.assert_not_called()
+        self.assertEqual(self.harness("note", "wait", "lead-none")[0], 1)
+
+    def test_the_first_message_of_a_lead_says_how_many_notes_wait_for_it(self):
+        store = Store()
+        lead = store.new_lead("Billing")["id"]
+        text, _, env = cli.prompt_for(store, "lead", lead)
+        self.assertNotIn("note", text)
+        for title in ("A", "B"):
+            store.send_note(store.new_note(title)["id"], lead)
+        text, _, env = cli.prompt_for(store, "lead", lead)
+        self.assertIn("2 notes from the owner wait for you", text)
+        self.assertIn('harness note inbox "$HARNESS_LEAD"', text)
+        self.assertEqual(env["HARNESS_LEAD"], lead)
+
     def test_a_worker_on_a_task_in_spec_makes_its_worktree_and_starts_the_work(self):
         repo = repository()
         _, task, _ = self.harness("task", "new", "Retry", "--repo", repo)
@@ -281,6 +344,68 @@ class CliTest(unittest.TestCase):
         with mock.patch("os.execvp") as start:
             self.harness("run", "reviewer", task)
         self.assertIn(f"diff main...harness/{task}", start.call_args.args[1][3])
+
+
+class NoteStoreTest(unittest.TestCase):
+    """The owner's notes: a draft, sent to a lead, delivered, resolved."""
+
+    def setUp(self):
+        self.store = Store(Path(tempfile.mkdtemp()))
+        self.lead = self.store.new_lead("Billing")["id"]
+
+    def test_a_note_goes_from_draft_to_resolved_and_can_go_to_another_lead(self):
+        note = self.store.new_note("  Retry  the charges ", "Line one\nLine two", "pink")
+        self.assertRegex(note["id"], r"^note-[0-9a-f]{8}$")
+        self.assertEqual((note["title"], note["body"], note["color"], note["state"], note["lead"]),
+                         ("Retry the charges", "Line one\nLine two", "pink", "draft", None))
+        self.assertEqual(self.store.new_note("Plain")["color"], "yellow")
+        changed = self.store.update_note(note["id"], body="Only one line", color="blue")
+        self.assertEqual((changed["title"], changed["body"], changed["color"]), ("Retry the charges", "Only one line", "blue"))
+        with self.assertRaises(HarnessError):
+            self.store.resolve_note(note["id"])
+        sent = self.store.send_note(note["id"], self.lead, "  by Friday ")
+        self.assertEqual((sent["state"], sent["lead"], sent["extra"]), ("waiting", self.lead, "by Friday"))
+        self.assertIsInstance(sent["sent"], int)
+        self.assertEqual([n["id"] for n in self.store.deliver_notes(self.lead)], [note["id"]])
+        self.assertEqual(self.store.note(note["id"])["state"], "delivered")
+        self.assertEqual(self.store.deliver_notes(self.lead), [])
+        resolved = self.store.resolve_note(note["id"], "two tasks")
+        self.assertEqual((resolved["state"], resolved["result"]), ("resolved", "two tasks"))
+        other = self.store.new_lead("Search")["id"]
+        again = self.store.send_note(note["id"], other)
+        self.assertEqual((again["state"], again["lead"], again["extra"], again["result"]), ("waiting", other, None, None))
+        self.assertEqual([n["id"] for n in self.store.notes(other)], [note["id"]])
+        self.assertEqual(self.store.notes(self.lead), [])
+        self.store.remove_note(note["id"])
+        self.assertEqual(len(self.store.notes()), 1)
+        with self.assertRaises(HarnessError):
+            self.store.note(note["id"])
+
+    def test_wrong_notes_are_refused(self):
+        note = self.store.new_note("Fine")["id"]
+        for bad in [lambda: self.store.new_note(""), lambda: self.store.new_note("x" * 201),
+                    lambda: self.store.new_note("T", "x" * 20001), lambda: self.store.new_note("T", color="red"),
+                    lambda: self.store.update_note(note, title=" "), lambda: self.store.update_note(note, body=5),
+                    lambda: self.store.send_note(note, "lead-none"), lambda: self.store.send_note("note-zz", self.lead),
+                    lambda: self.store.note("../leads/x"), lambda: self.store.remove_note("note-00000000"),
+                    lambda: self.store.deliver_notes("lead-none"),
+                    lambda: self.store.send_note(note, self.lead, "x" * 20001)]:
+            with self.assertRaises(HarnessError):
+                bad()
+        self.assertEqual(self.store.note(note)["state"], "draft")
+
+    def test_a_removed_lead_gives_its_notes_back_as_drafts(self):
+        waiting, delivered, resolved = (self.store.new_note(title)["id"] for title in ("A", "B", "C"))
+        for note in (waiting, delivered, resolved):
+            self.store.send_note(note, self.lead, "extra")
+            if note != waiting:
+                self.store.deliver_notes(self.lead)
+        self.store.resolve_note(resolved, "done")
+        self.store.remove_lead(self.lead)
+        for note in (waiting, delivered):
+            record = self.store.note(note)
+            self.assertEqual((record["state"], record["lead"], record["extra"], record["sent"]), ("draft", None, None, None))
+        self.assertEqual(self.store.note(resolved)["state"], "resolved")
 
 
 class BackgroundTest(unittest.TestCase):

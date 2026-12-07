@@ -1,0 +1,20 @@
+{
+  "name": "harness-notes",
+  "title": "Notes",
+  "html": "index.html",
+  "size": "large",
+  "backend": "backend.py",
+  "terminals": {
+    "commands": {
+      "lead": "harness run lead {lead}"
+    }
+  },
+  "icon": {
+    "paths": [
+      "M5 4h14v10l-6 6H5z",
+      "M13 20v-6h6",
+      "M8 8h8M8 11h5"
+    ],
+    "color": "#eab308"
+  }
+}

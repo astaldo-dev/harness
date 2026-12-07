@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 APPS = {
     "cockpit": ("harness.store", "harness.sessions", "cockpit.files", "cockpit.git", "cockpit.main"),
     "panel": ("harness.store", "harness.sessions", "panel.main"),
+    "notes": ("harness.store", "harness.sessions", "notes.main"),
 }
 
 HEAD = '''#!/usr/bin/env python3
