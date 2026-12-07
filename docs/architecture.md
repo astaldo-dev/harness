@@ -8,12 +8,16 @@ All state is in one folder: `$HARNESS_STATE`, else
 - `leads/<lead>.json`: `id`, `name`, `dir` (the folder the lead works in),
   `created` and `session`, the agent session of the lead.
 - `tasks/<task>/task.json`: `id`, `title`, `lead`, `phase`, `repo`, `base`,
-  `branch`, `worktree`, `note`, `needs_owner`, `created`, `updated` and
-  `sessions`, the agent session of each role (`worker`, `reviewer`) that
-  runs or ran last on it.
+  `branch`, `worktree`, `note`, `needs_owner`, `created`, `updated`,
+  `done_at` (when it went to `done`; a task done before the harness
+  recorded it counts its `updated`) and `sessions`, the agent session of
+  each role (`worker`, `reviewer`) that runs or ran last on it.
 - `tasks/<task>/spec.md`: what the task is to do.
 - `worktrees/<task>`: the worktree of a task, on branch `harness/<task>`.
 - `agents/<agent>`: what `harness agent install` wrote for an agent.
+- `settings.json`: the settings of the whole harness: `done_days`, how many
+  days (1 to 3650) a done task still shows in the control panel and the
+  cockpits, or `null` for all of them; 30 without the file.
 
 `harness lead remove <lead> [--tasks keep|delete]` (or the control panel)
 removes a lead: its tasks stay with `lead: null`, or their folders in
@@ -37,7 +41,17 @@ state at the same time.
 | `done` | nothing |
 
 A change of phase clears `needs_owner`; `harness task ask` sets it with
-the question in `note`.
+the question in `note`. The move to `done` records `done_at`.
+
+## Done tasks
+
+A done task stays in the state. The windows show the tasks of
+`shown_tasks` (`harness/store.py`): every task not done, and the done ones
+done within the last `done_days` days. The control panel sets the window
+in the head of its `Done` column (`set_done_days`), `harness settings
+done-days <n|all>` on the command line; `harness settings` shows it. A
+cockpit reads it at its next refresh. `harness status` and `harness task
+list` show every task.
 
 ## Roles and agents
 
@@ -71,6 +85,9 @@ starting becomes a question on the task for the lead.
 
 Panesmith downloads the harness, installs its apps and layouts and puts
 `bin/` on the `PATH` of its terminals. The control panel shows the tasks
-by phase and opens a lead's layout: its terminal, where the owner talks to
+by phase in four columns (`Spec`, `Working`, `Review`, `Done`, the latest
+done first) and opens a lead's layout: its terminal, where the owner talks to
 the lead (`harness run lead`), and its cockpit: its agents, files and git.
 A new task's folder is in Files at once and its `spec.md` opens there.
+The cockpit shows its lead's done tasks within the window too, muted and
+without sessions; their folders are not in Files.

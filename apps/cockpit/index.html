@@ -646,11 +646,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
 </div>
 
 <script id="model">
-// The model of the agents graph: pure functions of the backend's `state` (a lead, its session and its open tasks).
+// The model of the agents graph: pure functions of the backend's `state` (a lead, its session and its tasks: the open
+// ones, and the done ones within the window the Control panel sets).
 // The lead's lane is the first row: its session's node and to its right its running subagents (each with its running
 // children), its running workflows (a diamond with its agents in a grid) and `+N finished` for the subagents and
-// workflows that ended. Every open task is a row below: its node (phase, title, ⚑) and to its right the session of
-// each role that works on it (worker, reviewer) with its running subagents. An ended session is only its node.
+// workflows that ended. Every task is a row below: its node (phase, title, ⚑) and to its right the session of
+// each role that works on it (worker, reviewer) with its running subagents. An ended session is only its node. A done
+// task is its node only, muted, after the open ones.
 
 function dur(seconds) {
   if (typeof seconds !== 'number' || Number.isNaN(seconds)) return '–'
@@ -723,8 +725,9 @@ function agentNode(block, session, a, shape) {
   }
 }
 
-// The graph of a lead: `blocks` (the lead's lane, then one per open task) with their nodes and edges, `live` when
-// anything runs, `flag` when anyone waits for the owner, and totals for the summary.
+// The graph of a lead: `blocks` (the lead's lane, then one per open task, then one per done task, the latest done
+// first) with their nodes and edges, `live` when anything runs, `flag` when anyone waits for the owner, and totals for
+// the summary (`tasks`: the open ones, `done`: the done ones shown).
 function harnessGraph(state) {
   const blocks = []
   let live = false
@@ -774,18 +777,23 @@ function harnessGraph(state) {
       }
     }
   }
-  const tasks = state && Array.isArray(state.tasks) ? state.tasks.filter((t) => t && typeof t === 'object' && t.id != null) : []
-  for (const task of tasks) {
+  const all = state && Array.isArray(state.tasks) ? state.tasks.filter((t) => t && typeof t === 'object' && t.id != null) : []
+  const tasks = all.filter((t) => t.phase !== 'done')
+  const doneAt = (t) => (typeof t.done_at === 'number' ? t.done_at : 0)
+  const done = all.filter((t) => t.phase === 'done').sort((a, b) => doneAt(b) - doneAt(a))
+  for (const task of [...tasks, ...done]) {
+    const isDone = task.phase === 'done'
     const block = { id: `task:${task.id}`, kind: 'task', root: `t:${task.id}`, nodes: [], edges: [], clusters: [] }
     blocks.push(block)
-    const roles = Array.isArray(task.sessions) ? task.sessions.filter((x) => x && typeof x === 'object' && x.id != null) : []
+    const roles = isDone ? [] : Array.isArray(task.sessions) ? task.sessions.filter((x) => x && typeof x === 'object' && x.id != null) : []
     const working = roles.some((x) => x.state === 'working')
-    flag = flag || task.needs_owner === true
+    flag = flag || (!isDone && task.needs_owner === true)
     block.nodes.push({
       id: block.root, kind: 'task', shape: 'task', label: task.title || task.id, taskId: task.id, phase: task.phase ?? null,
-      note: task.note ?? null, needsOwner: task.needs_owner === true, branch: task.branch ?? null, worktree: task.worktree ?? null,
-      state: task.needs_owner === true ? 'waiting' : working ? 'running' : 'ended',
-      stateLabel: `${PHASE_LABELS[task.phase] ?? task.phase ?? '–'}${task.needs_owner === true ? ' · ⚑' : ''}`,
+      note: task.note ?? null, needsOwner: !isDone && task.needs_owner === true, branch: task.branch ?? null, worktree: task.worktree ?? null,
+      done: isDone, doneAt: isDone ? doneAt(task) || null : null,
+      state: isDone ? 'ended' : task.needs_owner === true ? 'waiting' : working ? 'running' : 'ended',
+      stateLabel: `${PHASE_LABELS[task.phase] ?? task.phase ?? '–'}${!isDone && task.needs_owner === true ? ' · ⚑' : ''}`,
       block: block.id, seed: seedOf(block.root),
     })
     for (const session of roles) {
@@ -804,7 +812,7 @@ function harnessGraph(state) {
   for (const n of nodes) n.r = nodeRadius(n)
   return {
     blocks, live, flag, nodes, edges: blocks.flatMap((b) => b.edges),
-    totals: { tasks: tasks.length, sessions, running },
+    totals: { tasks: tasks.length, done: done.length, sessions, running },
   }
 }
 
@@ -1151,9 +1159,10 @@ const graphView = (() => {
       node.append(el('span', null, name), ' ', el('b', null, value))
       return node
     }
-    const { tasks, sessions, running } = graph.totals
+    const { tasks, done, sessions, running } = graph.totals
     $('graph-sum').replaceChildren(
       item('open', `${tasks} ${tasks === 1 ? 'task' : 'tasks'}`),
+      ...(done ? [item('done', `${done} ${done === 1 ? 'task' : 'tasks'}`)] : []),
       el('span', 'gs', `${sessions} ${sessions === 1 ? 'session' : 'sessions'} · ${running} running ${running === 1 ? 'subagent' : 'subagents'}`),
     )
   }
@@ -1277,6 +1286,9 @@ const graphView = (() => {
   function drawTask(n, x, y, time) {
     const col = tone(n)
     const { w, h } = tileSize(n, (text, font) => { ctx.font = font; return ctx.measureText(text).width })
+    // A done task is muted: no one works on it any more.
+    ctx.save()
+    if (n.done) ctx.globalAlpha = 0.5
     ctx.beginPath()
     ctx.roundRect(x - w / 2, y - h / 2, w, h, TILE.RADIUS)
     ctx.fillStyle = C.card
@@ -1303,6 +1315,7 @@ const graphView = (() => {
       }
       at += row.font.size + 3 + LANE.LINE_GAP
     })
+    ctx.restore()
   }
 
   function drawAgent(n, x, y, time) {
@@ -1411,6 +1424,7 @@ const graphView = (() => {
       if (n.kind === 'task') {
         add('task', n.taskId)
         add('phase', n.stateLabel)
+        if (n.doneAt) add('done', new Date(n.doneAt).toLocaleString())
         if (n.note) add(n.needsOwner ? 'for you' : 'note', n.note)
         add('branch', n.branch)
         add('worktree', n.worktree)
@@ -4893,7 +4907,8 @@ let knownTasks = null
 
 function showNewSpecs(state) {
   const tasks = Array.isArray(state.tasks) ? state.tasks.filter((t) => t && t.id != null) : []
-  const fresh = knownTasks === null ? [] : tasks.filter((t) => !knownTasks.has(t.id) && t.folder)
+  // A done task that comes into view (a longer window) is no new spec.
+  const fresh = knownTasks === null ? [] : tasks.filter((t) => !knownTasks.has(t.id) && t.folder && t.phase !== 'done')
   knownTasks = new Set(tasks.map((t) => t.id))
   const task = fresh[fresh.length - 1]
   if (!task) return

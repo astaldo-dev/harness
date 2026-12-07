@@ -2,10 +2,11 @@
 
 The window's params name the lead (`{"lead": "<lead id>"}`, in `PANESMITH_PARAMS`). Every `TICK_S` seconds the backend
 asks Panesmith for the terminals (`{"panesmith": {"id", "op": "terminals"}}`); with the answer it reads the lead and
-its open tasks from the harness's state, the agent session of each recorded role (`harness.sessions`) and which
-terminal each session runs in. The window gets `state` when it changed; Files gets the lead's folder and the
-folder of each open task (with its `spec.md`, from the moment the lead makes it) and its worktree as roots, and the
-roots of Files are the tabs of Git.
+its tasks from the harness's state (those not done, and the done ones within the window of `Store.settings`, which the
+Control panel sets), the agent session of each recorded role (`harness.sessions`) and which terminal each session
+runs in; a done task comes with its `done_at` and without sessions. The window gets `state` when it changed; Files
+gets the lead's folder and the folder of each open task (with its `spec.md`, from the moment the lead makes it) and
+its worktree as roots, and the roots of Files are the tabs of Git.
 
 From the window: `state` (answers `state`), `start_lead` (the lead again: shows its terminal while it runs, else
 runs `harness run lead <lead>` in a terminal of this layout where only a shell waits, the one it ran in or one named
@@ -30,7 +31,7 @@ from pathlib import Path
 from cockpit import files as files_lib
 from cockpit import git as git_lib
 from harness import sessions as sessions_lib
-from harness.store import HarnessError, Store
+from harness.store import HarnessError, Store, done_time
 
 TICK_S = 2.0
 STOP_S = 5.0
@@ -155,8 +156,13 @@ class Cockpit:
         if isinstance(lead.get("session"), dict):
             pids.add(lead["session"].get("pid"))
         tasks = []
-        for task in self.store.tasks():
-            if task.get("lead") != self.lead or task.get("phase") == "done":
+        for task in self.store.shown_tasks():
+            if task.get("lead") != self.lead:
+                continue
+            if task.get("phase") == "done":
+                # Shown muted, without its sessions: no one works on it any more.
+                tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "branch", "worktree")}
+                             | {"folder": str(self.store.task_dir(task["id"])), "sessions": [], "done_at": done_time(task)})
                 continue
             recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
             found = []
@@ -167,7 +173,7 @@ class Cockpit:
                 if session is not None:
                     found.append(session)
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "branch", "worktree")}
-                         | {"folder": str(self.store.task_dir(task["id"])), "sessions": found})
+                         | {"folder": str(self.store.task_dir(task["id"])), "sessions": found, "done_at": None})
         self.sessions.forget(pids)
         return {"lead": {key: lead.get(key) for key in ("id", "name", "dir")}, "session": lead_session,
                 "tasks": tasks, "error": None}
@@ -184,8 +190,11 @@ class Cockpit:
             self.current = current
         lead = current.get("lead") or {}
         # The lead's folder, then each open task's: its folder with spec.md from the start, its worktree once it has one.
+        # A done task's are not watched.
         roots = [lead["dir"]] if lead.get("dir") else []
         for task in current.get("tasks", []):
+            if task.get("phase") == "done":
+                continue
             roots += [path for path in (task.get("folder"), task.get("worktree")) if path]
         self.files.post(("sessions", roots))
         self.send_state()

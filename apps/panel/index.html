@@ -147,9 +147,15 @@ header .spacer { flex: 1; }
 #remove-lead .problem { margin: 0; color: var(--blocked); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #remove-lead .problem[hidden] { display: none; }
 button.danger { background: var(--blocked); color: var(--bg); border-color: transparent; font-weight: 500; }
-#board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 0 16px 16px; }
+#board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 0 16px 16px; }
 .column { display: flex; flex-direction: column; min-height: 0; background: var(--inset); border: 1px solid var(--line); border-radius: var(--radius-panel); }
-.column h2 { display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 10px 12px 6px; font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.column h2 { display: flex; align-items: center; gap: 8px; margin: 0; padding: 10px 12px 6px; font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.column[data-phase="working"] { --phase: var(--implement); }
+.column h2::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--phase, var(--muted)); }
+.column h2 .spacer { flex: 1; }
+#done-days { margin: -4px 0; font: 400 11px/16px var(--mono); letter-spacing: 0; text-transform: none; color: var(--muted); padding: 1px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--control); cursor: pointer; }
+#done-days:hover { border-color: var(--line-strong); }
+.card .when { color: var(--done); font-family: var(--mono); font-size: 11px; }
 .column .cards { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 10px 10px; }
 .empty { color: var(--faint); font-size: 13px; padding: 4px 2px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 6px; }
@@ -165,10 +171,8 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
 .state.waiting { --tone: var(--blocked); }
 .card .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .card .actions button { font-size: 12px; padding: 2px 10px; }
-#done { padding: 0 16px 16px; }
-#done ul { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 2px; }
-#done li { color: var(--muted); font-size: 13px; }
-@media (max-width: 760px) { #board { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { #board { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); } }
+@media (max-width: 760px) { #board { grid-template-columns: 1fr; grid-auto-rows: auto; } }
 </style>
 </head>
 <body>
@@ -178,7 +182,6 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
     <h1>Control panel</h1>
     <span class="count" id="count"></span>
     <span class="spacer"></span>
-    <button type="button" id="done-toggle" aria-pressed="false">Done</button>
     <button type="button" class="primary" id="new-lead-button">New lead</button>
   </header>
   <form id="new-lead" hidden>
@@ -202,12 +205,14 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
     </div>
   </form>
   <main id="board"></main>
-  <section id="done" hidden></section>
 </div>
 
 <script id="model">
 // The model of the panel: pure functions of the backend's `state`.
-const COLUMNS = [['spec', 'Spec'], ['working', 'Working'], ['review', 'Review']]
+const COLUMNS = [['spec', 'Spec'], ['working', 'Working'], ['review', 'Review'], ['done', 'Done']]
+// How long a done task shows: the choices of the Done column; `null` is all of them.
+const DONE_DAYS = [1, 7, 30, 90, null]
+const DAY_MS = 24 * 60 * 60 * 1000
 const STATE_LABELS = { working: 'working', idle: 'waiting for input', waiting: 'waiting for permission', ended: 'ended' }
 
 // A task's card offers nothing to press: the owner talks to the lead, the workers and reviewers work in the
@@ -216,14 +221,41 @@ function actionsOf() {
   return []
 }
 
-// The open tasks by column, a task for the owner first; the done ones apart.
+// The tasks by column: in the open ones a task for the owner first, in Done the latest done first. The backend sends
+// only the done tasks within the window of the settings.
 function boardOf(state) {
   const tasks = state && Array.isArray(state.tasks) ? state.tasks : []
+  const doneAt = (t) => (typeof t.done_at === 'number' ? t.done_at : 0)
   const columns = COLUMNS.map(([phase, title]) => ({
     phase, title,
-    tasks: tasks.filter((t) => t.phase === phase).sort((a, b) => Number(b.needs_owner === true) - Number(a.needs_owner === true)),
+    tasks: tasks.filter((t) => t.phase === phase).sort(phase === 'done'
+      ? (a, b) => doneAt(b) - doneAt(a)
+      : (a, b) => Number(b.needs_owner === true) - Number(a.needs_owner === true)),
   }))
-  return { columns, done: tasks.filter((t) => t.phase === 'done'), open: tasks.filter((t) => t.phase !== 'done').length }
+  return { columns, done: tasks.filter((t) => t.phase === 'done').length, open: tasks.filter((t) => t.phase !== 'done').length }
+}
+
+// When a task was done, from now: `done just now`, `done 12 min ago`, `done 5 h ago`, `done 3 d ago`.
+function doneAgo(doneAt, now) {
+  if (typeof doneAt !== 'number' || !doneAt) return 'done'
+  const minutes = Math.floor(Math.max(0, now - doneAt) / 60000)
+  if (minutes < 1) return 'done just now'
+  if (minutes < 60) return `done ${minutes} min ago`
+  if (minutes < 24 * 60) return `done ${Math.floor(minutes / 60)} h ago`
+  return `done ${Math.floor(minutes / (24 * 60))} d ago`
+}
+
+function daysLabel(days) {
+  return days === null ? 'All' : days === 1 ? '1 day' : `${days} days`
+}
+
+// The choices of the window of done tasks: `[{ value, label }]`, `value` the days or `'all'`; a saved value that is
+// not one of them (set with `harness settings`) is among them too, in its order.
+function doneDaysOptions(saved) {
+  const days = DONE_DAYS.filter((d) => d !== null)
+  if (typeof saved === 'number' && !days.includes(saved)) days.push(saved)
+  days.sort((a, b) => a - b)
+  return [...days, null].map((d) => ({ value: d === null ? 'all' : String(d), label: daysLabel(d) }))
 }
 
 // What removing a lead touches: its name, how many tasks it has and how many of them are not done; null when the lead
@@ -245,7 +277,6 @@ function removalText(removal) {
 <script>
 const $ = (id) => document.getElementById(id)
 let current = null
-let showDone = false
 let folder = null
 let removing = null // the id of the lead the form `remove-lead` is about
 let removeSent = false
@@ -271,6 +302,11 @@ function card(task) {
   node.dataset.task = task.id
   node.append(el('div', 'title', task.title))
   node.append(el('div', 'meta', [task.id, task.lead_name, task.branch].filter(Boolean).join(' · ')))
+  if (task.phase === 'done') {
+    const when = el('div', 'when', doneAgo(task.done_at, Date.now()))
+    if (typeof task.done_at === 'number' && task.done_at) when.title = new Date(task.done_at).toLocaleString()
+    node.append(when)
+  }
   if (task.note) node.append(el('div', 'note', `${task.needs_owner ? '⚑ ' : ''}${task.note}`))
   const roles = el('div', 'roles')
   for (const [role, session] of Object.entries(task.roles || {})) {
@@ -293,7 +329,7 @@ function render() {
   if (!current) return
   showError(current.error)
   const board = boardOf(current)
-  $('count').textContent = `${board.open} open · ${board.done.length} done`
+  $('count').textContent = `${board.open} open · ${board.done} done`
   const leads = Array.isArray(current.leads) ? current.leads : []
   $('leads').replaceChildren(...leads.map((lead) => {
     const chip = el('span', 'lead')
@@ -314,18 +350,46 @@ function render() {
   renderRemoval()
   $('board').replaceChildren(...board.columns.map((column) => {
     const node = el('section', 'column')
+    node.dataset.phase = column.phase
     const head = el('h2', null, column.title)
     head.append(el('span', null, String(column.tasks.length)))
+    if (column.phase === 'done') head.append(el('span', 'spacer'), doneDaysSelect())
     const cards = el('div', 'cards')
     if (column.tasks.length) cards.append(...column.tasks.map(card))
-    else cards.append(el('div', 'empty', column.phase === 'spec' ? 'A lead writes the specs of its tasks here.' : 'Nothing here.'))
+    else cards.append(el('div', 'empty', column.phase === 'spec' ? 'A lead writes the specs of its tasks here.'
+      : column.phase === 'done' ? 'No task done in this time.' : 'Nothing here.'))
     node.append(head, cards)
     return node
   }))
-  $('done').hidden = !showDone
-  const list = el('ul')
-  list.append(...board.done.map((task) => el('li', null, `${task.title} · ${task.id}`)))
-  $('done').replaceChildren(el('h2', 'count', `Done (${board.done.length})`), list)
+}
+
+// The window of done tasks, in the head of the Done column: one select, kept between renders.
+const doneDays = el('select')
+doneDays.id = 'done-days'
+doneDays.title = 'How long a done task shows, here and in the cockpits'
+doneDays.setAttribute('aria-label', 'Show the tasks done within')
+doneDays.addEventListener('change', () => {
+  send({ type: 'set_done_days', days: doneDays.value === 'all' ? null : Number(doneDays.value) })
+})
+
+function doneDaysSelect() {
+  const settings = current && current.settings && typeof current.settings === 'object' ? current.settings : null
+  doneDays.hidden = !settings
+  if (!settings) return doneDays
+  const saved = typeof settings.done_days === 'number' ? settings.done_days : null
+  const options = doneDaysOptions(saved)
+  const value = saved === null ? 'all' : String(saved)
+  const key = options.map((o) => o.value).join(',')
+  if (doneDays.dataset.options !== key) {
+    doneDays.replaceChildren(...options.map((o) => {
+      const option = el('option', null, o.label)
+      option.value = o.value
+      return option
+    }))
+    doneDays.dataset.options = key
+  }
+  doneDays.value = value
+  return doneDays
 }
 
 function removalError(text) {
@@ -374,11 +438,6 @@ $('remove-lead').addEventListener('submit', (event) => {
   send({ type: 'remove_lead', lead: removing, tasks: choice ? choice.value : 'keep' })
 })
 
-$('done-toggle').addEventListener('click', () => {
-  showDone = !showDone
-  $('done-toggle').setAttribute('aria-pressed', String(showDone))
-  render()
-})
 $('new-lead-button').addEventListener('click', () => {
   $('new-lead').hidden = false
   $('lead-name').focus()
@@ -419,6 +478,8 @@ panesmith.backend.onMessage((message) => {
     showError(message.error)
   }
 })
+// `done … ago` moves on with the time.
+setInterval(render, 60000)
 panesmith.backend.onExit((info) => showError(`backend exited (code ${info && info.code}): ${(info && info.error) || ''}`))
 send({ type: 'state' })
 </script>

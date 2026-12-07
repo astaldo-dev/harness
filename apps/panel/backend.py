@@ -17,6 +17,8 @@ Everything lives under one folder, `state_dir()`:
   that runs or ran last on it (its agent and process, nothing more: the
   harness keeps no metrics, durations or token counts).
 - `tasks/<id>/spec.md`: what the task is to do, written by the lead.
+- `settings.json`: the settings of the whole harness: `done_days`, how many days a done task still shows in the
+  Control panel and the cockpits (`null`: all of them; without the file `DONE_DAYS`).
 
 A task goes `spec` -> `working` -> `review` -> `done`. Writes are atomic
 (a temporary file renamed over the old one) and serialized by a lock on the
@@ -51,6 +53,10 @@ ROLES = ("lead", "worker", "reviewer")
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 MAX_TITLE = 200
 MAX_NOTE = 2000
+
+DONE_DAYS = 30
+MAX_DONE_DAYS = 3650
+DAY_MS = 24 * 60 * 60 * 1000
 
 
 class HarnessError(Exception):
@@ -90,6 +96,33 @@ def check_note(note: str | None) -> str | None:
     if len(note) > MAX_NOTE:
         raise HarnessError(f"a note has at most {MAX_NOTE} characters")
     return note or None
+
+
+def check_done_days(days):
+    """A window of done tasks: whole days from 1 to `MAX_DONE_DAYS`, or `None` for all of them."""
+    if days is None:
+        return None
+    if type(days) is not int or not 1 <= days <= MAX_DONE_DAYS:
+        raise HarnessError(f"done tasks show for 1 to {MAX_DONE_DAYS} days, or all of them")
+    return days
+
+
+def done_time(task: dict) -> int:
+    """When the task was done: its `done_at`, else (done before the harness recorded it) its `updated`."""
+    for key in ("done_at", "updated"):
+        value = task.get(key)
+        if type(value) is int:
+            return value
+    return 0
+
+
+def shown_tasks(tasks: list, days, at: int | None = None) -> list:
+    """The tasks the windows show: every task not done, and the done ones done within the last `days` days (all of
+    them when `days` is `None`)."""
+    if days is None:
+        return list(tasks)
+    since = (now() if at is None else at) - days * DAY_MS
+    return [task for task in tasks if task.get("phase") != "done" or done_time(task) >= since]
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -268,6 +301,8 @@ class Store:
             if phase != current and phase not in NEXT.get(current, set()):
                 allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
                 raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
+            if phase == "done" and current != "done":
+                record["done_at"] = now()
             record["phase"] = phase
             record["note"] = note
             record["needs_owner"] = False
@@ -303,6 +338,39 @@ class Store:
                 write_json(self.lead_path(ref), record)
         else:
             self.update_task(ref, lambda record: record.setdefault("sessions", {}).__setitem__(role, session))
+
+    # -- settings ----------------------------------------------------------------------------------------------------
+
+    def settings(self) -> dict:
+        """The settings of the harness: `done_days`, `DONE_DAYS` when unset or when the file or its value is not one the
+        harness writes (the windows go on showing)."""
+        try:
+            data = read_json(self.root / "settings.json")
+        except (FileNotFoundError, HarnessError):
+            data = {}
+        days = data.get("done_days", DONE_DAYS)
+        try:
+            days = check_done_days(days)
+        except HarnessError:
+            days = DONE_DAYS
+        return {"done_days": days}
+
+    def set_done_days(self, days) -> dict:
+        """How many days a done task still shows (1 to `MAX_DONE_DAYS`), or `None` for all of them."""
+        days = check_done_days(days)
+        with self.locked():
+            path = self.root / "settings.json"
+            try:
+                data = read_json(path)
+            except (FileNotFoundError, HarnessError):
+                data = {}
+            data["done_days"] = days
+            write_json(path, data)
+        return self.settings()
+
+    def shown_tasks(self) -> list[dict]:
+        """The tasks the windows show (`shown_tasks` with the window of the settings)."""
+        return shown_tasks(self.tasks(), self.settings()["done_days"])
 
     def status(self) -> dict:
         """Everything the windows show."""
@@ -567,9 +635,12 @@ From the window:
 - `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
   (`harness.background`): the owner talks only to the lead;
-- `show` (`task`, `role`): shows the terminal the role's session runs in.
+- `show` (`task`, `role`): shows the terminal the role's session runs in;
+- `set_done_days` (`days`: 1 to 3650, or `null` for all): how long a done task still shows, here and in the cockpits
+  (`Store.set_done_days`).
 
-To the window: `state` (`leads`, `tasks`, `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
+To the window: `state` (`leads`, `tasks`: the tasks not done and the done ones within the window, a done one with its
+`done_at`; `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
 
 Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
 `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
@@ -586,7 +657,7 @@ import threading
 import time
 
 from harness import sessions as sessions_lib
-from harness.store import HarnessError, Store
+from harness.store import HarnessError, Store, done_time, shown_tasks
 
 TICK_S = 2.0
 TIMEOUT_S = 30.0
@@ -645,10 +716,11 @@ class Panel:
             return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
 
         status = self.store.status()
+        settings = self.store.settings()
         names = {lead["id"]: lead["name"] for lead in status["leads"]}
         pids = set()
         tasks = []
-        for task in status["tasks"]:
+        for task in shown_tasks(status["tasks"], settings["done_days"]):
             recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
             roles = {}
             for role in ROLES:
@@ -660,16 +732,17 @@ class Panel:
                                    "background": session.get("background") is True,
                                    "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
-                         | {"lead_name": names.get(task.get("lead")), "roles": roles})
+                         | {"lead_name": names.get(task.get("lead")), "roles": roles,
+                            "done_at": done_time(task) if task.get("phase") == "done" else None})
         self.sessions.forget(pids)
         leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")} for lead in status["leads"]]
-        return {"type": "state", "leads": leads, "tasks": tasks, "error": None}
+        return {"type": "state", "leads": leads, "tasks": tasks, "settings": settings, "error": None}
 
     def send_state(self, force=False):
         try:
             message = self.build()
         except HarnessError as failure:
-            message = {"type": "state", "leads": [], "tasks": [], "error": str(failure)}
+            message = {"type": "state", "leads": [], "tasks": [], "settings": None, "error": str(failure)}
         if not force and message == self.last:
             return
         self.last = message
@@ -695,6 +768,8 @@ class Panel:
             self.start_operation(kind, self.remove_lead_flow(message.get("lead"), message.get("tasks", "keep")))
         elif kind == "show":
             self.start_operation(kind, self.show_flow(message.get("task"), message.get("role")))
+        elif kind == "set_done_days":
+            self.set_done_days(message)
         else:
             self.send({"type": "error", "error": "invalid window message"})
 
@@ -710,6 +785,19 @@ class Panel:
         if operation is None or body.get("id") != operation["request"]:
             return
         self.advance(body)
+
+    def set_done_days(self, message):
+        """How long a done task still shows: saved at once (it asks Panesmith nothing), then the new `state`."""
+        error = None
+        if "days" not in message:
+            error = "days is a number of days, or null for all"
+        else:
+            try:
+                self.store.set_done_days(message["days"])
+            except HarnessError as failure:
+                error = str(failure)
+        self.send({"type": "result", "action": "set_done_days", "ok": error is None, "error": error})
+        self.send_state(force=True)
 
     # -- actions -----------------------------------------------------------------------------------------------------
 

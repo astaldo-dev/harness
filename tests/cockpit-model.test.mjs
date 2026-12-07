@@ -33,7 +33,7 @@ test("the lead's lane shows its running agents, the ended ones as +N finished", 
     ['workflow', 'workflow', 'check'], ['subagent', 'arc', 'checker'], ['group', 'group', '+1 finished'],
   ])
   assert.equal(graph.live, true)
-  assert.deepEqual(graph.totals, { tasks: 0, sessions: 1, running: 2 })
+  assert.deepEqual(graph.totals, { tasks: 0, done: 0, sessions: 1, running: 2 })
 })
 
 test('every open task is a row with the sessions of its roles and their running subagents', () => {
@@ -108,4 +108,17 @@ test('the tasks stand side by side, each its tile on top and the sessions of its
   assert.ok(at(wide, 's:W').y > at(wide, 't:a').y)
   const narrow = blockLayout(graph, measure, 200)
   assert.ok(at(narrow, 't:b').y > at(narrow, 't:a').y, 'the columns wrap at the width')
+})
+
+test('a done task is its tile only, muted, after the open ones, the latest done first', () => {
+  const graph = harnessGraph({ lead, session: null, tasks: [
+    task('old', 'done', [], { done_at: 1000 }),
+    task('new', 'done', [session('W', 'worker', 'ended')], { done_at: 9000, needs_owner: true }),
+    task('open', 'spec'),
+  ] })
+  assert.deepEqual(graph.blocks.map((b) => b.id), ['task:open', 'task:new', 'task:old'])
+  const [, fresh] = graph.blocks
+  assert.deepEqual(fresh.nodes.map((n) => [n.kind, n.stateLabel, n.state, n.done, n.doneAt, n.needsOwner]), [['task', 'done', 'ended', true, 9000, false]])
+  assert.equal(graph.flag, false)
+  assert.deepEqual(graph.totals, { tasks: 1, done: 2, sessions: 0, running: 0 })
 })

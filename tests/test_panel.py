@@ -4,7 +4,7 @@ from unittest import mock
 from helpers import TempCase
 
 from harness import sessions as sessions_lib
-from harness.store import Store
+from harness.store import DAY_MS, Store
 from panel import main as panel_main
 
 
@@ -110,3 +110,32 @@ class PanelTest(TempCase):
         self.panel.handle({"type": "remove_lead", "lead": lead["id"]})
         self.assertEqual(self.results()[-1]["error"], "another action is still running")
         self.assertEqual(len(self.store.leads()), 1)
+
+    def test_the_state_has_the_done_tasks_in_the_window_and_the_setting(self):
+        old = self.store.new_task("Old")
+        with mock.patch("harness.store.now", return_value=1_000):
+            self.store.set_phase(old["id"], "done")
+        fresh = self.store.new_task("Fresh")
+        self.store.set_phase(fresh["id"], "done")
+        waiting = self.store.new_task("Waiting")
+        state = self.panel.build()
+        self.assertEqual(state["settings"], {"done_days": 30})
+        self.assertEqual([t["id"] for t in state["tasks"]], [fresh["id"], waiting["id"]])
+        shown = {t["id"]: t for t in state["tasks"]}
+        self.assertEqual(shown[fresh["id"]]["done_at"], self.store.task(fresh["id"])["done_at"])
+        self.assertIsNone(shown[waiting["id"]]["done_at"])
+        # All: the old one too; the window sends no message but the new state.
+        self.panel.handle({"type": "set_done_days", "days": None})
+        self.assertEqual(self.results()[-1], {"type": "result", "action": "set_done_days", "ok": True, "error": None})
+        state = self.sent[-1]
+        self.assertEqual((state["type"], state["settings"]), ("state", {"done_days": None}))
+        self.assertEqual(sorted(t["id"] for t in state["tasks"]), sorted([old["id"], fresh["id"], waiting["id"]]))
+        self.assertEqual(self.store.settings(), {"done_days": None})
+        self.panel.handle({"type": "set_done_days", "days": 7})
+        self.assertEqual(self.store.settings(), {"done_days": 7})
+        # A message the harness does not take changes nothing.
+        for bad in [{"days": 0}, {"days": "7"}, {"days": True}, {}]:
+            self.panel.handle({"type": "set_done_days", **bad})
+            self.assertFalse(self.results()[-1]["ok"], bad)
+        self.assertEqual(self.store.settings(), {"done_days": 7})
+        self.assertEqual(DAY_MS, 86_400_000)

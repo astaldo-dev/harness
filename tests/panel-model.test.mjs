@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/panel/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, removalOf, removalText }`, model)
+vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, removalOf, removalText, doneAgo, doneDaysOptions }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
@@ -21,9 +21,42 @@ test('the open tasks go into their columns, a question for the owner first', () 
     { id: 'a', phase: 'working' }, { id: 'b', phase: 'working', needs_owner: true }, { id: 'c', phase: 'spec' },
     { id: 'd', phase: 'done' },
   ] })
-  assert.deepEqual(board.columns.map((c) => [c.phase, c.tasks.map((t) => t.id)]), [['spec', ['c']], ['working', ['b', 'a']], ['review', []]])
-  assert.deepEqual(board.done.map((t) => t.id), ['d'])
+  assert.deepEqual(board.columns.map((c) => [c.phase, c.tasks.map((t) => t.id)]), [['spec', ['c']], ['working', ['b', 'a']], ['review', []], ['done', ['d']]])
+  assert.equal(board.done, 1)
   assert.equal(board.open, 3)
+})
+
+test('Done is the fourth column, the latest done first', () => {
+  const board = boardOf({ tasks: [
+    { id: 'early', phase: 'done', done_at: 1000 }, { id: 'late', phase: 'done', done_at: 5000 },
+    { id: 'unknown', phase: 'done', done_at: null }, { id: 'open', phase: 'review' },
+  ] })
+  const done = board.columns[3]
+  assert.deepEqual([done.phase, done.title], ['done', 'Done'])
+  assert.deepEqual(done.tasks.map((t) => t.id), ['late', 'early', 'unknown'])
+  assert.deepEqual([board.open, board.done], [1, 3])
+})
+
+test('a done task says how long ago it was done', () => {
+  const now = 1_000_000_000_000
+  const ago = model.api.doneAgo
+  assert.equal(ago(now - 20 * 1000, now), 'done just now')
+  assert.equal(ago(now - 12 * 60 * 1000, now), 'done 12 min ago')
+  assert.equal(ago(now - 5 * 3600 * 1000, now), 'done 5 h ago')
+  assert.equal(ago(now - 3 * 86400 * 1000 - 1000, now), 'done 3 d ago')
+  assert.equal(ago(now + 5000, now), 'done just now')
+  assert.equal(ago(null, now), 'done')
+})
+
+test('the window of done tasks offers 1, 7, 30, 90 days and all, and a value set elsewhere', () => {
+  const options = (saved) => plain(model.api.doneDaysOptions(saved))
+  assert.deepEqual(options(30), [
+    { value: '1', label: '1 day' }, { value: '7', label: '7 days' }, { value: '30', label: '30 days' },
+    { value: '90', label: '90 days' }, { value: 'all', label: 'All' },
+  ])
+  assert.deepEqual(options(null).map((o) => o.value), ['1', '7', '30', '90', 'all'])
+  assert.deepEqual(options(14).map((o) => o.label), ['1 day', '7 days', '14 days', '30 days', '90 days', 'All'])
+  assert.deepEqual(options(365).map((o) => o.value), ['1', '7', '30', '90', '365', 'all'])
 })
 
 test('removing a lead says how many tasks it has and how many are not done', () => {
