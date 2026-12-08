@@ -22,6 +22,8 @@ Everything lives under one folder, `state_dir()`:
 - `notes/<id>.json`: a note the owner sticks on the board of Notes, with a
   title, a body and a color; sent to a lead, it goes `draft` -> `waiting`
   -> `delivered` -> `resolved`.
+- `waits/<lead>.lock`: locked (shared) while `harness note wait` waits for the
+  notes of the lead, so the lead's Stop hook knows whether it runs.
 
 A task goes `spec` -> `working` -> `delivery` -> `done`. In `delivery` its reviewer checks the change: it sends the
 task back to `working` with what to fix, or approves it (`approved`), and then the task waits for the owner, who
@@ -590,6 +592,38 @@ class Store:
                     write_json(self.note_path(note["id"]), note)
                     delivered.append(note)
         return delivered
+
+    def waiting_notes(self, lead: str) -> list[dict]:
+        """The notes that wait for lead `lead`, read only: they stay `waiting`."""
+        self.lead(lead)
+        return [note for note in self.notes(lead) if note.get("state") == "waiting"]
+
+    def wait_path(self, lead: str) -> Path:
+        self.lead(lead)
+        return self.root / "waits" / f"{lead}.lock"
+
+    @contextlib.contextmanager
+    def waiting_for_notes(self, lead: str):
+        """Holds, while the block runs, the mark that someone waits for the notes of lead `lead` (`harness note
+        wait`): a shared lock on `waits/<lead>.lock`, which ends with the process however it ends."""
+        path = self.wait_path(lead)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            yield
+
+    def someone_waits(self, lead: str) -> bool:
+        """Whether a process waits for the notes of lead `lead` now (it holds the mark of `waiting_for_notes`)."""
+        path = self.wait_path(lead)
+        if not path.exists():
+            return False
+        with open(path, "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return False
 
     def resolve_note(self, note: str, result: str | None = None) -> dict:
         """The lead is done with note `note`, with what came of it."""
