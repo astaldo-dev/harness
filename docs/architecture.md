@@ -23,7 +23,6 @@ All state is in one folder: `$HARNESS_STATE`, else
   `updated`, and once sent `lead`, `extra`, `sent` and, when resolved,
   `result`.
 - `worktrees/<task>`: the worktree of a task, on branch `harness/<task>`.
-- `agents/<agent>`: what `harness agent install` wrote for an agent.
 - `waits/<lead>.lock`: locked (shared) by `harness note wait` while it waits
   for the lead's notes; the lock ends with its process, however it ends.
 - `settings.json`: the settings of the whole harness: `done_days`, how many

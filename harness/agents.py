@@ -4,7 +4,10 @@ A role (`roles/<role>.md`) is plain Markdown with a short front matter, the
 same for every agent. An adapter turns the roles into what its agent reads
 and says how to start a role:
 
-- `install(roles, target)` writes the roles where the agent finds them.
+- `plugin_files(version)` is the plugin of the roles in the agent's form,
+  which `dev/agents.py` writes into `agents/<agent>/`. Panesmith adds it to
+  the agents the user connected, with each agent's own command
+  (`agents` in `panesmith-harness.json`).
 - `command(role, prompt)` is the command line that starts the role.
 
 The harness itself never asks an agent anything; it starts it in a terminal
@@ -17,16 +20,13 @@ import json
 import os
 import hashlib
 import re
-import shlex
 import shutil
-import subprocess
 from pathlib import Path
 
 from .store import ROLES, HarnessError
 
 HERE = Path(__file__).resolve().parent.parent
 ROLES_DIR = HERE / "roles"
-HARNESS = HERE / "bin" / "harness"
 
 # The name of the plugin and of its marketplace for Claude Code.
 CLAUDE_MARKETPLACE = "panesmith-harness"
@@ -66,16 +66,17 @@ class Claude:
     def plugin_dir(self, target: Path) -> Path:
         return target / "plugins" / CLAUDE_PLUGIN
 
-    def stop_hook(self, harness: Path) -> str:
+    def stop_hook(self) -> str:
         """The command of the plugin's Stop hook: outside a lead (no `HARNESS_LEAD`, or a worker or reviewer with
-        `HARNESS_TASK`) it ends at once; in a lead `harness note check-stop` says whether the lead may stop. It never
-        fails: the plugin is the user's, so the hook runs in every session of Claude Code."""
+        `HARNESS_TASK`) it ends at once; in a lead the `harness` command of Panesmith's terminals says whether the
+        lead may stop (`harness note check-stop`). It never fails: the plugin is the user's, so the hook runs in every
+        session of Claude Code."""
         return (
-            '[ -n "${HARNESS_LEAD:-}" ] && [ -z "${HARNESS_TASK:-}" ] && [ -x %s ] && %s note check-stop 2>/dev/null;'
-            " exit 0" % (shlex.quote(str(harness)), shlex.quote(str(harness)))
+            '[ -n "${HARNESS_LEAD:-}" ] && [ -z "${HARNESS_TASK:-}" ] && command -v harness >/dev/null 2>&1'
+            " && harness note check-stop 2>/dev/null; exit 0"
         )
 
-    def plugin_files(self, version: str, harness: Path) -> dict[str, str]:
+    def plugin_files(self, version: str) -> dict[str, str]:
         """The files of the marketplace with the plugin, by their path under the target. The plugin's version is
         `version` and a fingerprint of everything else in it, so a changed role is a new version Claude Code takes."""
         plugin = f"plugins/{CLAUDE_PLUGIN}"
@@ -91,7 +92,7 @@ class Claude:
             )
             + "\n",
             f"{plugin}/hooks/hooks.json": json.dumps(
-                {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": self.stop_hook(harness), "timeout": 10}]}]}},
+                {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": self.stop_hook(), "timeout": 10}]}]}},
                 indent=2,
             )
             + "\n",
@@ -114,36 +115,17 @@ class Claude:
         ) + "\n"
         return files
 
-    def install_files(self, target: Path, version: str, harness: Path = HARNESS) -> list[Path]:
-        """Writes the marketplace with the plugin of the roles under `target`; the files written."""
-        plugin = self.plugin_dir(target)
-        if plugin.exists():
-            shutil.rmtree(plugin)
+    def write_files(self, target: Path, version: str) -> list[Path]:
+        """Writes the marketplace with the plugin of the roles into `target`, as it is now; the files written."""
+        if target.exists():
+            shutil.rmtree(target)
         written = []
-        for name, text in self.plugin_files(version, harness).items():
+        for name, text in self.plugin_files(version).items():
             path = target / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             written.append(path)
         return written
-
-    def install_commands(self, target: Path) -> list[list[str]]:
-        """What registers the marketplace and installs the plugin for the user's Claude Code, and then takes the
-        plugin as it is now: an install of a plugin that is there changes nothing, an update takes its new version
-        (Claude Code keeps a copy of each version it installed)."""
-        plugin = f"{CLAUDE_PLUGIN}@{CLAUDE_MARKETPLACE}"
-        return [
-            [self.program, "plugin", "marketplace", "add", str(target)],
-            [self.program, "plugin", "marketplace", "update", CLAUDE_MARKETPLACE],
-            [self.program, "plugin", "install", plugin, "--scope", "user"],
-            [self.program, "plugin", "update", plugin, "--scope", "user"],
-        ]
-
-    def uninstall_commands(self) -> list[list[str]]:
-        return [
-            [self.program, "plugin", "uninstall", f"{CLAUDE_PLUGIN}@{CLAUDE_MARKETPLACE}"],
-            [self.program, "plugin", "marketplace", "remove", CLAUDE_MARKETPLACE],
-        ]
 
     # `claude --bg` says `backgrounded · <short id> · <name>`.
     BACKGROUNDED = re.compile(r"backgrounded\W+([0-9a-f]{8})\b")
@@ -184,17 +166,3 @@ def adapter(name: str):
 def agent_name() -> str:
     """The agent the roles run in: `$HARNESS_AGENT`, else `claude`."""
     return os.environ.get("HARNESS_AGENT") or "claude"
-
-
-def run_commands(commands: list[list[str]], tolerate: tuple[str, ...] = ("already",)) -> None:
-    """Runs each command, stopping at the first that fails, with what it said. A failure that
-    says one of `tolerate` (e.g. the marketplace is already added) counts as done."""
-    for line in commands:
-        if shutil.which(line[0]) is None:
-            raise HarnessError(f"{line[0]} is not installed (not on PATH)")
-        done = subprocess.run(line, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-        if done.returncode != 0:
-            said = (done.stderr or done.stdout).strip()
-            if any(word in said.lower() for word in tolerate):
-                continue
-            raise HarnessError(f"{' '.join(line)} failed: {said or f'exit code {done.returncode}'}")

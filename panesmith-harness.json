@@ -12,6 +12,9 @@
     "layouts/harness.json"
   ],
   "start": "layouts/harness.json",
+  "agents": {
+    "claude-code": "agents/claude"
+  },
   "requires": {
     "platforms": [
       "linux",

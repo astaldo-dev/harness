@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"${HARNESS_LEAD:-}\" ] && [ -z \"${HARNESS_TASK:-}\" ] && command -v harness >/dev/null 2>&1 && harness note check-stop 2>/dev/null; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

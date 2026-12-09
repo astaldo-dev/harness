@@ -86,14 +86,18 @@ harness note done <note> --result "Two tasks"
 
 The roles are plain Markdown, the same for every agent; an adapter in
 `harness/agents.py` turns them into what its agent reads and starts a role.
-Today the harness supports **Claude Code**: `harness agent install` makes
-the roles the agents of a plugin (`harness@panesmith-harness`), with a hook
-that keeps a lead waiting for its notes.
+Today the harness supports **Claude Code**: the roles are the agents of a
+plugin (`harness@panesmith-harness`, in `agents/claude/`), with a hook that
+keeps a lead waiting for its notes. `agents` in `panesmith-harness.json`
+names the plugin of each agent, and Panesmith adds it to the agents the user
+connected when it installs or updates the harness, with the agent's own
+command.
 
-After you update the harness, run `harness agent install` again and restart
-the leads that run: Claude Code reads a role when a session starts. The
-plugin's version carries a fingerprint of the roles, so each install takes
-them as they are now, even when `VERSION` is the same.
+`agents/` is written from `roles/` and `VERSION` by `python3 dev/agents.py`;
+after you change a role, run it, and Install again in Panesmith. Restart the
+leads that run: Claude Code reads a role when a session starts. The plugin's
+version carries a fingerprint of the roles, so each install takes them as
+they are now, even when `VERSION` is the same.
 
 ## Needs
 
@@ -110,6 +114,7 @@ them as they are now, even when `VERSION` is the same.
   where only a shell waits, else in a new one) or shows it while it runs: its agents graph (the lead's lane, then a tile per open task with the sessions
   of its roles under it, then a muted tile per task done within the window), Files (with each task's folder and its spec from the start) and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
 - `apps/notes`: Notes, the owner's notes for the leads; sending one to a lead that does not run starts it.
+- `agents/`: the plugin of the roles for each agent, written by `python3 dev/agents.py`.
 - `bin/harness`: the command line.
 - `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
   the commands (`cli.py`).

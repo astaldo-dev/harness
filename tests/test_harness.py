@@ -10,7 +10,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from harness import agents, cli  # noqa: E402
 from harness.store import DAY_MS, HarnessError, Store, shown_tasks  # noqa: E402
@@ -678,10 +679,10 @@ class BackgroundTest(unittest.TestCase):
 
 class ClaudeTest(unittest.TestCase):
     def test_the_roles_become_a_plugin_and_the_reviewer_cannot_write(self):
-        target = Path(tempfile.mkdtemp())
-        agents.Claude().install_files(target, "1.2.3")
+        target = Path(tempfile.mkdtemp()) / "claude"
+        agents.Claude().write_files(target, "1.2.3")
         market = json.loads((target / ".claude-plugin" / "marketplace.json").read_text())
-        self.assertEqual(market["plugins"], [{"name": "harness", "source": "./plugins/harness"}])
+        self.assertEqual((market["name"], market["plugins"]), ("panesmith-harness", [{"name": "harness", "source": "./plugins/harness"}]))
         plugin = target / "plugins" / "harness"
         self.assertRegex(json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["version"], r"^1\.2\.3\+[0-9a-f]{12}$")
         reviewer = (plugin / "agents" / "reviewer.md").read_text()
@@ -695,8 +696,8 @@ class ClaudeTest(unittest.TestCase):
         def version_of(files):
             return json.loads(files["plugins/harness/.claude-plugin/plugin.json"])["version"]
 
-        same = claude.plugin_files("0.1.0", Path("/h/bin/harness"))
-        self.assertEqual(version_of(same), version_of(claude.plugin_files("0.1.0", Path("/h/bin/harness"))))
+        same = claude.plugin_files("0.1.0")
+        self.assertEqual(version_of(same), version_of(claude.plugin_files("0.1.0")))
         read = agents.read_role
 
         def edited(role):
@@ -704,30 +705,32 @@ class ClaudeTest(unittest.TestCase):
             return (meta, body + "More.\n") if role == "lead" else (meta, body)
 
         with mock.patch.object(agents, "read_role", side_effect=edited):
-            changed = claude.plugin_files("0.1.0", Path("/h/bin/harness"))
+            changed = claude.plugin_files("0.1.0")
         self.assertTrue(version_of(changed).startswith("0.1.0+"))
         self.assertNotEqual(version_of(same), version_of(changed))
-        # The hook calls the harness it was installed from: another harness is another version too.
-        self.assertNotEqual(version_of(same), version_of(claude.plugin_files("0.1.0", Path("/other/bin/harness"))))
 
-    def test_the_plugin_has_a_stop_hook_that_asks_the_harness(self):
-        target = Path(tempfile.mkdtemp())
-        agents.Claude().install_files(target, "1.2.3", Path("/h/bin/harness"))
-        hooks = json.loads((target / "plugins" / "harness" / "hooks" / "hooks.json").read_text())["hooks"]
+    def test_the_plugin_has_a_stop_hook_that_asks_the_harness_of_the_terminal(self):
+        files = agents.Claude().plugin_files("1.2.3")
+        hooks = json.loads(files["plugins/harness/hooks/hooks.json"])["hooks"]
         command = hooks["Stop"][0]["hooks"][0]["command"]
-        self.assertIn("/h/bin/harness note check-stop", command)
+        self.assertIn("harness note check-stop", command)
         self.assertTrue(command.endswith("exit 0"))
 
     def test_the_stop_hook_is_silent_outside_a_lead_and_never_fails(self):
         state = Path(tempfile.mkdtemp())
-        harness = Path(__file__).resolve().parent.parent / "bin" / "harness"
-        command = agents.Claude().stop_hook(harness)
+        # The `harness` command of Panesmith's terminals, on the PATH.
+        bin_dir = Path(tempfile.mkdtemp())
+        launcher = bin_dir / "harness"
+        launcher.write_text(f"#!/bin/sh\nexec {sys.executable} {ROOT / 'bin' / 'harness'} \"$@\"\n")
+        launcher.chmod(0o755)
+        command = agents.Claude().stop_hook()
         lead = Store(state).new_lead("Billing")["id"]
         base = {key: value for key, value in os.environ.items() if not key.startswith("HARNESS_")}
+        path = f"{bin_dir}{os.pathsep}{base.get('PATH', '')}"
 
         def hook(**env):
             return subprocess.run(["sh", "-c", command], input="{}", capture_output=True, text=True,
-                                  env={**base, "HARNESS_STATE": str(state), **env})
+                                  env={**base, "PATH": path, "HARNESS_STATE": str(state), **env})
 
         for env in ({}, {"HARNESS_LEAD": lead, "HARNESS_TASK": "a-task"}, {"HARNESS_LEAD": "no-such-lead"},
                     {"HARNESS_LEAD": lead, "HARNESS_STATE": "/dev/null/state"}):
@@ -736,26 +739,16 @@ class ClaudeTest(unittest.TestCase):
         done = hook(HARNESS_LEAD=lead)
         self.assertEqual(done.returncode, 0)
         self.assertEqual(json.loads(done.stdout)["decision"], "block")
-        missing = subprocess.run(["sh", "-c", agents.Claude().stop_hook(Path("/no/bin/harness"))], input="{}",
-                                 capture_output=True, text=True, env={**base, "HARNESS_LEAD": lead})
+        # Outside Panesmith's terminals there is no `harness`: silent.
+        missing = subprocess.run(["sh", "-c", command], input="{}", capture_output=True, text=True,
+                                 env={**base, "PATH": "/usr/bin:/bin", "HARNESS_LEAD": lead})
         self.assertEqual((missing.returncode, missing.stdout), (0, ""))
 
-    def test_installing_runs_claude_takes_a_marketplace_that_is_there_and_updates_the_plugin(self):
-        calls = []
-
-        def run(line, **_):
-            calls.append(line)
-            failed = line[2:4] == ["marketplace", "add"]
-            return subprocess.CompletedProcess(line, 1 if failed else 0, "", "already added" if failed else "")
-
-        with mock.patch("shutil.which", return_value="/usr/bin/claude"), mock.patch("subprocess.run", side_effect=run):
-            agents.run_commands(agents.Claude().install_commands(Path("/m")))
-        self.assertEqual(calls, [
-            ["claude", "plugin", "marketplace", "add", "/m"],
-            ["claude", "plugin", "marketplace", "update", "panesmith-harness"],
-            ["claude", "plugin", "install", "harness@panesmith-harness", "--scope", "user"],
-            ["claude", "plugin", "update", "harness@panesmith-harness", "--scope", "user"],
-        ])
+    def test_the_plugin_in_the_repository_is_written_from_the_roles(self):
+        check = subprocess.run([sys.executable, "-I", str(ROOT / "dev" / "agents.py"), "--check"], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        manifest = json.loads((ROOT / "panesmith-harness.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["agents"], {"claude-code": "agents/claude"})
 
 
 class StopCheckTest(unittest.TestCase):
