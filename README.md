@@ -69,7 +69,8 @@ makes tasks of it. The note stays on the board and shows where it is:
 *Draft*, *Waiting for* the lead, *With* the lead, *Resolved by* the lead.
 
 A lead that runs waits for its notes in the background
-(`harness note wait`), so a note wakes it up. A lead that does not run is
+(`harness note wait`), so a note wakes it up; a hook reminds it when it ends
+a turn without that wait running, or with notes waiting. A lead that does not run is
 started in its terminal (or a new one in its folder) and gets the note
 first thing. Removing a lead puts its notes back as drafts.
 
@@ -86,7 +87,13 @@ harness note done <note> --result "Two tasks"
 The roles are plain Markdown, the same for every agent; an adapter in
 `harness/agents.py` turns them into what its agent reads and starts a role.
 Today the harness supports **Claude Code**: `harness agent install` makes
-the roles the agents of a plugin (`harness@panesmith-harness`).
+the roles the agents of a plugin (`harness@panesmith-harness`), with a hook
+that keeps a lead waiting for its notes.
+
+After you update the harness, run `harness agent install` again and restart
+the leads that run: Claude Code reads a role when a session starts. The
+plugin's version carries a fingerprint of the roles, so each install takes
+them as they are now, even when `VERSION` is the same.
 
 ## Needs
 

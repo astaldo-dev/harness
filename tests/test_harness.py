@@ -683,23 +683,165 @@ class ClaudeTest(unittest.TestCase):
         market = json.loads((target / ".claude-plugin" / "marketplace.json").read_text())
         self.assertEqual(market["plugins"], [{"name": "harness", "source": "./plugins/harness"}])
         plugin = target / "plugins" / "harness"
-        self.assertEqual(json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["version"], "1.2.3")
+        self.assertRegex(json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["version"], r"^1\.2\.3\+[0-9a-f]{12}$")
         reviewer = (plugin / "agents" / "reviewer.md").read_text()
         self.assertIn("disallowedTools: Edit, Write, NotebookEdit", reviewer)
         self.assertNotIn("disallowedTools", (plugin / "agents" / "worker.md").read_text())
         self.assertIn("You are a **reviewer**", reviewer)
 
-    def test_installing_runs_claude_and_takes_a_marketplace_that_is_there(self):
+    def test_a_changed_role_is_a_new_version_of_the_plugin(self):
+        claude = agents.Claude()
+
+        def version_of(files):
+            return json.loads(files["plugins/harness/.claude-plugin/plugin.json"])["version"]
+
+        same = claude.plugin_files("0.1.0", Path("/h/bin/harness"))
+        self.assertEqual(version_of(same), version_of(claude.plugin_files("0.1.0", Path("/h/bin/harness"))))
+        read = agents.read_role
+
+        def edited(role):
+            meta, body = read(role)
+            return (meta, body + "More.\n") if role == "lead" else (meta, body)
+
+        with mock.patch.object(agents, "read_role", side_effect=edited):
+            changed = claude.plugin_files("0.1.0", Path("/h/bin/harness"))
+        self.assertTrue(version_of(changed).startswith("0.1.0+"))
+        self.assertNotEqual(version_of(same), version_of(changed))
+        # The hook calls the harness it was installed from: another harness is another version too.
+        self.assertNotEqual(version_of(same), version_of(claude.plugin_files("0.1.0", Path("/other/bin/harness"))))
+
+    def test_the_plugin_has_a_stop_hook_that_asks_the_harness(self):
+        target = Path(tempfile.mkdtemp())
+        agents.Claude().install_files(target, "1.2.3", Path("/h/bin/harness"))
+        hooks = json.loads((target / "plugins" / "harness" / "hooks" / "hooks.json").read_text())["hooks"]
+        command = hooks["Stop"][0]["hooks"][0]["command"]
+        self.assertIn("/h/bin/harness note check-stop", command)
+        self.assertTrue(command.endswith("exit 0"))
+
+    def test_the_stop_hook_is_silent_outside_a_lead_and_never_fails(self):
+        state = Path(tempfile.mkdtemp())
+        harness = Path(__file__).resolve().parent.parent / "bin" / "harness"
+        command = agents.Claude().stop_hook(harness)
+        lead = Store(state).new_lead("Billing")["id"]
+        base = {key: value for key, value in os.environ.items() if not key.startswith("HARNESS_")}
+
+        def hook(**env):
+            return subprocess.run(["sh", "-c", command], input="{}", capture_output=True, text=True,
+                                  env={**base, "HARNESS_STATE": str(state), **env})
+
+        for env in ({}, {"HARNESS_LEAD": lead, "HARNESS_TASK": "a-task"}, {"HARNESS_LEAD": "no-such-lead"},
+                    {"HARNESS_LEAD": lead, "HARNESS_STATE": "/dev/null/state"}):
+            done = hook(**env)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), env)
+        done = hook(HARNESS_LEAD=lead)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(json.loads(done.stdout)["decision"], "block")
+        missing = subprocess.run(["sh", "-c", agents.Claude().stop_hook(Path("/no/bin/harness"))], input="{}",
+                                 capture_output=True, text=True, env={**base, "HARNESS_LEAD": lead})
+        self.assertEqual((missing.returncode, missing.stdout), (0, ""))
+
+    def test_installing_runs_claude_takes_a_marketplace_that_is_there_and_updates_the_plugin(self):
         calls = []
 
         def run(line, **_):
             calls.append(line)
-            failed = line[2] == "marketplace"
+            failed = line[2:4] == ["marketplace", "add"]
             return subprocess.CompletedProcess(line, 1 if failed else 0, "", "already added" if failed else "")
 
         with mock.patch("shutil.which", return_value="/usr/bin/claude"), mock.patch("subprocess.run", side_effect=run):
             agents.run_commands(agents.Claude().install_commands(Path("/m")))
-        self.assertEqual(calls[1], ["claude", "plugin", "install", "harness@panesmith-harness", "--scope", "user"])
+        self.assertEqual(calls, [
+            ["claude", "plugin", "marketplace", "add", "/m"],
+            ["claude", "plugin", "marketplace", "update", "panesmith-harness"],
+            ["claude", "plugin", "install", "harness@panesmith-harness", "--scope", "user"],
+            ["claude", "plugin", "update", "harness@panesmith-harness", "--scope", "user"],
+        ])
+
+
+class StopCheckTest(unittest.TestCase):
+    """`harness note check-stop`: what the Stop hook says when an agent ends its turn."""
+
+    def setUp(self):
+        self.store = Store(Path(tempfile.mkdtemp()))
+        self.lead = self.store.new_lead("Billing")["id"]
+        self.env = {"HARNESS_LEAD": self.lead}
+
+    def send(self):
+        note = self.store.new_note("RAM usage")["id"]
+        self.store.send_note(note, self.lead)
+        return note
+
+    def test_a_lead_without_a_note_wait_is_reminded_to_start_it(self):
+        said = cli.stop_check(self.store, self.env, '{"stop_hook_active": false}')
+        self.assertEqual(said["decision"], "block")
+        self.assertIn(f"harness note wait {self.lead}", said["reason"])
+
+    def test_a_waiting_note_blocks_and_stays_waiting(self):
+        note = self.send()
+        with self.store.waiting_for_notes(self.lead):
+            said = cli.stop_check(self.store, self.env, "{}")
+        self.assertEqual(said["decision"], "block")
+        self.assertIn("1 note from the owner waits for you", said["reason"])
+        self.assertIn(f"harness note inbox {self.lead}", said["reason"])
+        self.assertEqual(self.store.note(note)["state"], "waiting")
+
+    def test_nothing_while_note_wait_runs(self):
+        with self.store.waiting_for_notes(self.lead):
+            self.assertTrue(self.store.someone_waits(self.lead))
+            self.assertIsNone(cli.stop_check(self.store, self.env, "{}"))
+        self.assertFalse(self.store.someone_waits(self.lead))
+        self.assertEqual(cli.stop_check(self.store, self.env, "{}")["decision"], "block")
+
+    def test_note_wait_holds_the_mark_while_it_waits(self):
+        seen = []
+
+        def sleep(_):
+            seen.append(self.store.someone_waits(self.lead))
+            self.send()
+
+        with mock.patch("time.sleep", side_effect=sleep):
+            notes = cli.wait_for_notes(self.store, self.lead)
+        self.assertEqual((seen, len(notes)), ([True], 1))
+        self.assertFalse(self.store.someone_waits(self.lead))
+
+    def test_a_note_wait_in_another_process_counts(self):
+        harness = Path(__file__).resolve().parent.parent / "bin" / "harness"
+        env = {**os.environ, "HARNESS_STATE": str(self.store.root)}
+        waiter = subprocess.Popen([sys.executable, str(harness), "note", "wait", self.lead], env=env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if self.store.someone_waits(self.lead):
+                    break
+                subprocess.run(["sleep", "0.05"], check=True)
+            self.assertIsNone(cli.stop_check(self.store, self.env, "{}"))
+        finally:
+            waiter.kill()
+            waiter.wait()
+        self.assertEqual(cli.stop_check(self.store, self.env, "{}")["decision"], "block")
+
+    def test_workers_reviewers_others_and_a_second_stop_are_let_go(self):
+        self.send()
+        self.assertIsNone(cli.stop_check(self.store, {}, "{}"))
+        self.assertIsNone(cli.stop_check(self.store, {**self.env, "HARNESS_TASK": "a-task"}, "{}"))
+        self.assertIsNone(cli.stop_check(self.store, self.env, '{"stop_hook_active": true}'))
+
+    def test_the_command_prints_the_block_and_never_fails(self):
+        # The tests may run inside a worker of the harness: no task of its own here.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("HARNESS_TASK", None)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HARNESS_LEAD": self.lead}), mock.patch.object(cli, "Store", return_value=self.store), \
+                mock.patch("sys.stdin", io.StringIO("not json")), redirect_stdout(out):
+            self.assertEqual(cli.main(["note", "check-stop"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["decision"], "block")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HARNESS_LEAD": "lead-gone"}), mock.patch.object(cli, "Store", return_value=self.store), \
+                mock.patch("sys.stdin", io.StringIO("{}")), redirect_stdout(out):
+            self.assertEqual(cli.main(["note", "check-stop"]), 0)
+        self.assertEqual(out.getvalue(), "")
 
 
 class PrivacyTest(unittest.TestCase):

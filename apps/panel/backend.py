@@ -22,6 +22,8 @@ Everything lives under one folder, `state_dir()`:
 - `notes/<id>.json`: a note the owner sticks on the board of Notes, with a
   title, a body and a color; sent to a lead, it goes `draft` -> `waiting`
   -> `delivered` -> `resolved`.
+- `waits/<lead>.lock`: locked (shared) while `harness note wait` waits for the
+  notes of the lead, so the lead's Stop hook knows whether it runs.
 
 A task goes `spec` -> `working` -> `delivery` -> `done`. In `delivery` its reviewer checks the change: it sends the
 task back to `working` with what to fix, or approves it (`approved`), and then the task waits for the owner, who
@@ -591,6 +593,38 @@ class Store:
                     delivered.append(note)
         return delivered
 
+    def waiting_notes(self, lead: str) -> list[dict]:
+        """The notes that wait for lead `lead`, read only: they stay `waiting`."""
+        self.lead(lead)
+        return [note for note in self.notes(lead) if note.get("state") == "waiting"]
+
+    def wait_path(self, lead: str) -> Path:
+        self.lead(lead)
+        return self.root / "waits" / f"{lead}.lock"
+
+    @contextlib.contextmanager
+    def waiting_for_notes(self, lead: str):
+        """Holds, while the block runs, the mark that someone waits for the notes of lead `lead` (`harness note
+        wait`): a shared lock on `waits/<lead>.lock`, which ends with the process however it ends."""
+        path = self.wait_path(lead)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            yield
+
+    def someone_waits(self, lead: str) -> bool:
+        """Whether a process waits for the notes of lead `lead` now (it holds the mark of `waiting_for_notes`)."""
+        path = self.wait_path(lead)
+        if not path.exists():
+            return False
+        with open(path, "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return False
+
     def resolve_note(self, note: str, result: str | None = None) -> dict:
         """The lead is done with note `note`, with what came of it."""
         result = check_text(result, "a note's result", MAX_NOTE) or None
@@ -870,7 +904,9 @@ from __future__ import annotations
 
 import json
 import os
+import hashlib
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -879,6 +915,7 @@ from .store import ROLES, HarnessError
 
 HERE = Path(__file__).resolve().parent.parent
 ROLES_DIR = HERE / "roles"
+HARNESS = HERE / "bin" / "harness"
 
 # The name of the plugin and of its marketplace for Claude Code.
 CLAUDE_MARKETPLACE = "panesmith-harness"
@@ -901,6 +938,14 @@ def read_role(role: str) -> tuple[dict, str]:
     return meta, body.lstrip("\n")
 
 
+def fingerprint(files: dict[str, str]) -> str:
+    """A short hash of files (path to text): it changes when any of them does."""
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0" + files[name].encode() + b"\0")
+    return digest.hexdigest()[:12]
+
+
 class Claude:
     """Claude Code: the roles become the agents of a plugin in a local marketplace."""
 
@@ -910,43 +955,36 @@ class Claude:
     def plugin_dir(self, target: Path) -> Path:
         return target / "plugins" / CLAUDE_PLUGIN
 
-    def install_files(self, target: Path, version: str) -> list[Path]:
-        """Writes the marketplace with the plugin of the roles under `target`; the files written."""
-        written = []
+    def stop_hook(self, harness: Path) -> str:
+        """The command of the plugin's Stop hook: outside a lead (no `HARNESS_LEAD`, or a worker or reviewer with
+        `HARNESS_TASK`) it ends at once; in a lead `harness note check-stop` says whether the lead may stop. It never
+        fails: the plugin is the user's, so the hook runs in every session of Claude Code."""
+        return (
+            '[ -n "${HARNESS_LEAD:-}" ] && [ -z "${HARNESS_TASK:-}" ] && [ -x %s ] && %s note check-stop 2>/dev/null;'
+            " exit 0" % (shlex.quote(str(harness)), shlex.quote(str(harness)))
+        )
 
-        def write(path: Path, text: str) -> None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-            written.append(path)
-
-        plugin = self.plugin_dir(target)
-        if plugin.exists():
-            shutil.rmtree(plugin)
-        write(
-            target / ".claude-plugin" / "marketplace.json",
-            json.dumps(
+    def plugin_files(self, version: str, harness: Path) -> dict[str, str]:
+        """The files of the marketplace with the plugin, by their path under the target. The plugin's version is
+        `version` and a fingerprint of everything else in it, so a changed role is a new version Claude Code takes."""
+        plugin = f"plugins/{CLAUDE_PLUGIN}"
+        files = {
+            ".claude-plugin/marketplace.json": json.dumps(
                 {
                     "name": CLAUDE_MARKETPLACE,
                     "owner": {"name": "Panesmith harness"},
                     "description": "The roles of the Panesmith harness.",
-                    "plugins": [{"name": CLAUDE_PLUGIN, "source": f"./plugins/{CLAUDE_PLUGIN}"}],
+                    "plugins": [{"name": CLAUDE_PLUGIN, "source": f"./{plugin}"}],
                 },
                 indent=2,
             )
             + "\n",
-        )
-        write(
-            plugin / ".claude-plugin" / "plugin.json",
-            json.dumps(
-                {
-                    "name": CLAUDE_PLUGIN,
-                    "version": version,
-                    "description": "Lead, worker and reviewer of the Panesmith harness.",
-                },
+            f"{plugin}/hooks/hooks.json": json.dumps(
+                {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": self.stop_hook(harness), "timeout": 10}]}]}},
                 indent=2,
             )
             + "\n",
-        )
+        }
         for role in ROLES:
             meta, body = read_role(role)
             lines = ["---", f"name: {role}", f"description: {meta.get('description', role)}"]
@@ -954,14 +992,40 @@ class Claude:
             if meta.get("writes") == "no":
                 lines.append("disallowedTools: Edit, Write, NotebookEdit")
             lines.append("---")
-            write(plugin / "agents" / f"{role}.md", "\n".join(lines) + "\n\n" + body)
+            files[f"{plugin}/agents/{role}.md"] = "\n".join(lines) + "\n\n" + body
+        files[f"{plugin}/.claude-plugin/plugin.json"] = json.dumps(
+            {
+                "name": CLAUDE_PLUGIN,
+                "version": f"{version}+{fingerprint(files)}",
+                "description": "Lead, worker and reviewer of the Panesmith harness.",
+            },
+            indent=2,
+        ) + "\n"
+        return files
+
+    def install_files(self, target: Path, version: str, harness: Path = HARNESS) -> list[Path]:
+        """Writes the marketplace with the plugin of the roles under `target`; the files written."""
+        plugin = self.plugin_dir(target)
+        if plugin.exists():
+            shutil.rmtree(plugin)
+        written = []
+        for name, text in self.plugin_files(version, harness).items():
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
         return written
 
     def install_commands(self, target: Path) -> list[list[str]]:
-        """What registers the marketplace and installs the plugin, for the user's Claude Code."""
+        """What registers the marketplace and installs the plugin for the user's Claude Code, and then takes the
+        plugin as it is now: an install of a plugin that is there changes nothing, an update takes its new version
+        (Claude Code keeps a copy of each version it installed)."""
+        plugin = f"{CLAUDE_PLUGIN}@{CLAUDE_MARKETPLACE}"
         return [
             [self.program, "plugin", "marketplace", "add", str(target)],
-            [self.program, "plugin", "install", f"{CLAUDE_PLUGIN}@{CLAUDE_MARKETPLACE}", "--scope", "user"],
+            [self.program, "plugin", "marketplace", "update", CLAUDE_MARKETPLACE],
+            [self.program, "plugin", "install", plugin, "--scope", "user"],
+            [self.program, "plugin", "update", plugin, "--scope", "user"],
         ]
 
     def uninstall_commands(self) -> list[list[str]]:

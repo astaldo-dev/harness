@@ -24,6 +24,8 @@ All state is in one folder: `$HARNESS_STATE`, else
   `result`.
 - `worktrees/<task>`: the worktree of a task, on branch `harness/<task>`.
 - `agents/<agent>`: what `harness agent install` wrote for an agent.
+- `waits/<lead>.lock`: locked (shared) by `harness note wait` while it waits
+  for the lead's notes; the lock ends with its process, however it ends.
 - `settings.json`: the settings of the whole harness: `done_days`, how many
   days (1 to 3650) a done task still shows in the control panel and the
   cockpits, or `null` for all of them; 30 without the file.
@@ -106,6 +108,16 @@ agent, so a lead gets its notes so:
 - A lead that runs keeps `harness note wait "$HARNESS_LEAD"` running in the
   background (its role says so). It looks every 2 s; when a note waits, it
   delivers it, prints it and ends, which wakes the agent up.
+- So that a lead does not forget to start it again, the plugin has a
+  **Stop hook**: when an agent ends its turn it runs
+  `harness note check-stop` (hidden). In a lead (`HARNESS_LEAD` set,
+  `HARNESS_TASK` not) it holds the agent once with what to do: when notes
+  wait for it (read only, they stay `waiting`), run `harness note inbox` and
+  keep the wait running; else, when no `harness note wait` holds the lead's
+  `waits/<lead>.lock`, start it in the background. It never holds an agent
+  twice in a row (`stop_hook_active`), says nothing anywhere else (the
+  plugin is the user's, so the hook runs in every session of Claude Code)
+  and never fails: whatever goes wrong, it ends with 0 and says nothing.
 - A lead that does not run is started by Notes: `harness run lead <lead>` in
   its terminal (named by the lead's id) while only a shell waits there, else
   in a new terminal of that name in the lead's folder. Its first message
@@ -127,7 +139,8 @@ the terminal is then the agent's, so its pid finds the agent's session.
 The agent is `$HARNESS_AGENT`, else `claude`. An adapter
 (`harness/agents.py`) has:
 
-- `install_files(target, version)`: the roles in the agent's format;
+- `install_files(target, version, harness)`: the roles in the agent's format,
+  with hooks that call `harness`;
 - `install_commands(target)` and `uninstall_commands()`: what registers
   them with the agent;
 - `command(role, prompt)`: the command line that starts a role in a
@@ -144,6 +157,23 @@ The agent is `$HARNESS_AGENT`, else `claude`. An adapter
 "<first message>"`, which `harness task phase` runs when the task moves to
 `working` or `delivery` (`harness/tasks.py`, `harness/background.py`). What keeps one from
 starting becomes a question on the task for the lead.
+
+The plugin's version is `VERSION` and a fingerprint of all else it holds
+(`0.1.0+<12 hex digits>`): a changed role, or a hook that calls another
+`harness`, is a new version. `harness agent install` writes the plugin,
+then runs `claude plugin marketplace add <target>` (a marketplace that is
+there counts as done), `claude plugin marketplace update panesmith-harness`,
+`claude plugin install harness@panesmith-harness --scope user` and
+`claude plugin update harness@panesmith-harness --scope user`. Claude Code
+keeps a copy of each version it installed in `~/.claude/plugins/cache` and
+replaces it only for a new version, hence the fingerprint and the update
+(Claude Code 2.1.339 reads a plugin of a local marketplace from its folder
+instead, which the install has just written). Each command
+succeeds when nothing changed, so installing again is safe. A session reads
+its role when it starts: after an update of the harness run
+`harness agent install` and restart the leads that run.
+
+The plugin's `hooks/hooks.json` has the Stop hook of the notes (see Notes).
 
 ## In Panesmith
 

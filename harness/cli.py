@@ -23,7 +23,8 @@
     harness note list [--lead <lead>] [--json] | show <note> | remove <note>
     harness note send <note> --lead <lead> [--extra <text>]   (it waits for the lead)
     harness note inbox <lead>     (the notes that wait for the lead, from now delivered)
-    harness note wait <lead>      (waits until a note comes for the lead, then as inbox)
+    harness note wait <lead>      (waits until a note comes for the lead, then as inbox; the lead's Stop hook
+                                   sees that it waits)
     harness note done <note> [--result <text>]
     harness attach <task> [worker|reviewer]   (a background session in this terminal)
     harness run lead <lead> | run worker <task> | run reviewer <task>
@@ -116,12 +117,54 @@ def print_inbox(notes: list[dict], lead: str) -> None:
 
 
 def wait_for_notes(store: Store, lead: str) -> list[dict]:
-    """Looks every `WAIT_S` seconds until a note waits for `lead`, and delivers it."""
-    while True:
-        notes = store.deliver_notes(lead)
-        if notes:
-            return notes
-        time.sleep(WAIT_S)
+    """Looks every `WAIT_S` seconds until a note waits for `lead`, and delivers it. While it waits, the lead's Stop
+    hook sees that it does (`Store.someone_waits`)."""
+    with store.waiting_for_notes(lead):
+        while True:
+            notes = store.deliver_notes(lead)
+            if notes:
+                return notes
+            time.sleep(WAIT_S)
+
+
+def stop_check(store: Store, env, hook_input: str) -> dict | None:
+    """What the Stop hook of the plugin says when an agent ends its turn: `None` lets it stop; else a block, with
+    why, naming the lead (a command with `$HARNESS_LEAD` in it may need the owner's approval). Only a lead
+    (`HARNESS_LEAD` without `HARNESS_TASK`) is held, and never twice in a row
+    (`stop_hook_active`): when notes wait for it, or when no `harness note wait` runs for it."""
+    lead = env.get("HARNESS_LEAD")
+    if not lead or env.get("HARNESS_TASK"):
+        return None
+    try:
+        data = json.loads(hook_input) if hook_input.strip() else {}
+    except ValueError:
+        data = {}
+    if isinstance(data, dict) and data.get("stop_hook_active"):
+        return None
+    waiting = store.waiting_notes(lead)
+    if waiting:
+        count = len(waiting)
+        reason = (f"{count} note{'s' if count > 1 else ''} from the owner wait{'' if count > 1 else 's'} for you: run "
+                  f"`harness note inbox {lead}`, then keep `harness note wait {lead}` running in the background (Bash "
+                  f"with run_in_background).")
+    elif not store.someone_waits(lead):
+        reason = (f"No `harness note wait {lead}` runs for you, so a note of the owner would not reach you: start it "
+                  f"in the background (Bash with run_in_background) before you stop.")
+    else:
+        return None
+    return {"decision": "block", "reason": reason}
+
+
+def check_stop(store: Store) -> None:
+    """`harness note check-stop`, run by the Stop hook: prints the block, if any. It never fails, whatever is
+    wrong (no lead, a broken state): a hook that fails must not hold the agent."""
+    try:
+        hook_input = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
+        said = stop_check(store, os.environ, hook_input)
+    except Exception:  # noqa: BLE001 - the hook stays silent whatever goes wrong
+        return
+    if said:
+        print(json.dumps(said))
 
 
 def attach(store: Store, task_id: str, role: str | None) -> None:
@@ -231,6 +274,7 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--extra")
     note.add_parser("inbox").add_argument("lead")
     note.add_parser("wait").add_argument("lead")
+    note.add_parser("check-stop", help=argparse.SUPPRESS)
     done = note.add_parser("done")
     done.add_argument("note")
     done.add_argument("--result")
@@ -334,6 +378,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(line_of_note(store.send_note(args.note, args.lead, args.extra)))
             elif args.action == "inbox":
                 print_inbox(store.deliver_notes(args.lead), args.lead)
+            elif args.action == "check-stop":
+                check_stop(store)
             elif args.action == "wait":
                 try:
                     notes = wait_for_notes(store, args.lead)
