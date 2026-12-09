@@ -1,0 +1,13 @@
+{
+  "name": "panesmith-harness",
+  "owner": {
+    "name": "Panesmith harness"
+  },
+  "description": "The roles of the Panesmith harness.",
+  "plugins": [
+    {
+      "name": "harness",
+      "source": "./plugins/harness"
+    }
+  ]
+}

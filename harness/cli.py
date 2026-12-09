@@ -28,7 +28,6 @@
     harness note done <note> [--result <text>]
     harness attach <task> [worker|reviewer]   (a background session in this terminal)
     harness run lead <lead> | run worker <task> | run reviewer <task>
-    harness agent install | uninstall        (the roles for the agent, $HARNESS_AGENT or claude)
     harness version
 
 A task in `delivery` ends with the owner: the reviewer approves it, then the
@@ -206,10 +205,6 @@ def run_role(store: Store, role: str, ref: str) -> None:
         raise HarnessError(f"{line[0]} cannot start: {error}") from error
 
 
-def agent_target(store: Store, agent: str) -> Path:
-    return store.root / "agents" / agent
-
-
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="harness", description="The leads and tasks of the Panesmith harness.")
     sub = top.add_subparsers(dest="command", required=True)
@@ -286,10 +281,6 @@ def parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="start a role in this terminal")
     run.add_argument("role", choices=["lead", "worker", "reviewer"])
     run.add_argument("ref", help="the lead, or the task")
-
-    agent = sub.add_parser("agent", help="the roles for the agent").add_subparsers(dest="action", required=True)
-    agent.add_parser("install")
-    agent.add_parser("uninstall")
 
     sub.add_parser("version")
     return top
@@ -392,17 +383,6 @@ def main(argv: list[str] | None = None) -> int:
             run_role(store, args.role, args.ref)
         elif args.command == "attach":
             attach(store, args.task, args.role)
-        elif args.command == "agent":
-            name = agents.agent_name()
-            adapter = agents.adapter(name)
-            target = agent_target(store, name)
-            if args.action == "install":
-                adapter.install_files(target, version())
-                agents.run_commands(adapter.install_commands(target))
-                print(f"The roles are installed for {name}.")
-            else:
-                agents.run_commands(adapter.uninstall_commands(), tolerate=("not found", "not installed"))
-                print(f"The roles are removed from {name}.")
         else:
             print(version())
     except HarnessError as error:
