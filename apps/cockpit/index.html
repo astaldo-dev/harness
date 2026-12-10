@@ -858,7 +858,8 @@ function nodeLines(n) {
     // The head of its box: its title, `<phase> · <branch>`, and the note (what waits for the lead).
     lines.rows = [line(shorten(n.label, 34), FONTS.label, 'text'),
       line(n.branch ? `${n.stateLabel} · ${shorten(n.branch, 34)}` : n.stateLabel, FONTS.mono, 'tone')]
-    if (n.note) lines.rows.push(line(shorten(n.note, 40), FONTS.tiny, n.needsOwner ? 'blocked' : 'muted'))
+    // What waits for the owner: red when the work stands on it (a question), the box's green once it is approved.
+    if (n.note) lines.rows.push(line(shorten(n.note, 40), FONTS.tiny, n.needsOwner ? (n.state === 'approved' ? 'tone' : 'blocked') : 'muted'))
   } else if (n.kind === 'session' && n.inTask) {
     // A worker or reviewer inside its task's box: its role above it, its state below.
     lines.above.push(line(n.role || 'session', FONTS.label, 'text'))

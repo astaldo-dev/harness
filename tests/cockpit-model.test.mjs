@@ -80,6 +80,9 @@ test('a task in delivery says so, its iteration, and flags the owner when it is 
   assert.equal(checked.state, 'idle')
   assert.equal(graph.flag, true)
   assert.equal(graph.blocked, false, 'an approved task only waits for Done')
+  const rows = (state) => plain(nodeLines(graphOf({ lead, session: null, tasks: [state] }).nodes[0]).rows.map((r) => r.color))
+  assert.deepEqual(rows(task('a', 'delivery', [], { approved: true, needs_owner: true, note: 'Reviewed.' })), ['text', 'tone', 'tone'], 'its note in the green of its box')
+  assert.deepEqual(rows(task('q', 'working', [], { needs_owner: true, note: 'Which one?' })), ['text', 'tone', 'blocked'], 'a question in red')
 })
 
 test('a session waiting for a permission says so; an ended one is only its node', () => {
