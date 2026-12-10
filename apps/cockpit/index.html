@@ -222,7 +222,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
 #split-handle { flex: none; position: relative; height: 10px; cursor: row-resize; touch-action: none; outline: none; }
 #split-handle::before { content: ""; position: absolute; left: 0; right: 0; top: 4px; height: 2px; border-radius: 1px; background: transparent; }
 #split-handle:hover::before, #split-handle:focus-visible::before, #split.resizing #split-handle::before { background: var(--accent); }
-#split.resizing { cursor: row-resize; user-select: none; }
+#split.resizing { cursor: row-resize; -webkit-user-select: none; user-select: none; }
 #split[data-mode="graph"] .graph-panel, #split[data-mode="files"] #bottom { flex: 1 1 0px; }
 #split[data-mode="graph"] #bottom { flex: none; }
 #split[data-mode="graph"] #files .files-body, #split[data-mode="graph"] #files .files-tools,
@@ -1145,7 +1145,8 @@ const graphView = (() => {
   let view = { k: 1, tx: 0, ty: 0 }
   let viewMode = 'open'
   let hover = null
-  let mouse = [0, 0]
+  // Where the pointer is over the canvas; `null` while it is elsewhere.
+  let mouse = null
   let raf = 0
   let moving = false
   let drag = null
@@ -1512,8 +1513,9 @@ const graphView = (() => {
     }
     return null
   }
+  // The node under the pointer and its tip; none while the pointer is not over the canvas (Fit pressed, new data).
   function refreshHover() {
-    hover = pick(mouse[0], mouse[1])
+    hover = mouse ? pick(mouse[0], mouse[1]) : null
     if (hover) showTip(hover, mouse[0], mouse[1])
     else tip.hidden = true
   }
@@ -1593,6 +1595,7 @@ const graphView = (() => {
     if (!raf) repaint()
   })
   canvas.addEventListener('mouseleave', () => {
+    mouse = null
     hover = null
     tip.hidden = true
     if (!raf) repaint()
@@ -1618,7 +1621,7 @@ const graphView = (() => {
       $('graph-empty').hidden = next.blocks.length > 0
       relayout()
       hover = graph.nodes.find((n) => n.id === hoverId) || null
-      if (hover && layout && layout.nodes.has(hover.id)) showTip(hover, mouse[0], mouse[1])
+      if (hover && mouse && layout && layout.nodes.has(hover.id)) showTip(hover, mouse[0], mouse[1])
       else tip.hidden = true
       repaint()
     },
@@ -3209,6 +3212,8 @@ const filesPart = (() => {
     if (event.button !== 0 || splitDrag) return
     const available = splitAvailable()
     if (splitMode !== 'split' || available <= 0) return
+    // The drag selects nothing of what it passes over.
+    event.preventDefault()
     $('split-handle').setPointerCapture(event.pointerId)
     splitDrag = { id: event.pointerId, y: event.clientY, start: splitRatio, available, ratio: undefined }
     $('split').classList.add('resizing')
