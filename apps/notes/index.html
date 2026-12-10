@@ -199,9 +199,11 @@ function countText(state) {
   return `${notes.length - resolved} open · ${resolved} resolved`
 }
 
-// The tag of a note: its state, with its lead.
+// The tag of a note: its state, with its lead. A lead is called by its name and what it is ("API lead"): the name
+// alone reads as a thing ("With API").
 function statusOf(note) {
-  const lead = note.lead_name || note.lead || 'a removed lead'
+  const name = note.lead_name || note.lead
+  const lead = !name ? 'a removed lead' : /\blead$/i.test(name) ? name : `${name} lead`
   if (note.state === 'waiting') return { tone: 'waiting', label: `Waiting for ${lead}` }
   if (note.state === 'delivered') return { tone: 'delivered', label: `With ${lead}` }
   if (note.state === 'resolved') return { tone: 'resolved', label: `Resolved by ${lead}` }

@@ -27,9 +27,12 @@ test('the board shows the newest note first and the resolved ones only when aske
 test('the tag of a note says its state and its lead', () => {
   const label = (note) => plain(api.statusOf(note)).label
   assert.equal(label({ state: 'draft' }), 'Draft')
-  assert.equal(label({ state: 'waiting', lead: 'l1', lead_name: 'Billing' }), 'Waiting for Billing')
-  assert.equal(label({ state: 'delivered', lead: 'l1', lead_name: 'Billing' }), 'With Billing')
-  assert.equal(label({ state: 'resolved', lead: 'l1', lead_name: null }), 'Resolved by l1')
+  assert.equal(label({ state: 'waiting', lead: 'l1', lead_name: 'Billing' }), 'Waiting for Billing lead')
+  assert.equal(label({ state: 'delivered', lead: 'l1', lead_name: 'Billing' }), 'With Billing lead')
+  assert.equal(label({ state: 'resolved', lead: 'l1', lead_name: null }), 'Resolved by l1 lead')
+  // A name that says it already is not said twice; a lead that is gone has no name.
+  assert.equal(label({ state: 'delivered', lead: 'l1', lead_name: 'API lead' }), 'With API lead')
+  assert.equal(label({ state: 'delivered', lead: null, lead_name: null }), 'With a removed lead')
 })
 
 test('a note goes to one of the leads, which says whether it runs; the one it went to is chosen', () => {
