@@ -177,6 +177,7 @@ header.active .pill.state::before {
 }
 header.attention .pill.state { --tone: var(--blocked); }
 .flag { color: var(--blocked); }
+.flag.calm { color: var(--ready); }
 header [hidden] { display: none; }
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px 20px 20px; overflow: hidden; }
@@ -221,7 +222,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
 #split-handle { flex: none; position: relative; height: 10px; cursor: row-resize; touch-action: none; outline: none; }
 #split-handle::before { content: ""; position: absolute; left: 0; right: 0; top: 4px; height: 2px; border-radius: 1px; background: transparent; }
 #split-handle:hover::before, #split-handle:focus-visible::before, #split.resizing #split-handle::before { background: var(--accent); }
-#split.resizing { cursor: row-resize; user-select: none; }
+#split.resizing { cursor: row-resize; -webkit-user-select: none; user-select: none; }
 #split[data-mode="graph"] .graph-panel, #split[data-mode="files"] #bottom { flex: 1 1 0px; }
 #split[data-mode="graph"] #bottom { flex: none; }
 #split[data-mode="graph"] #files .files-body, #split[data-mode="graph"] #files .files-tools,
@@ -569,9 +570,9 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
     <span class="key"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>subagent · its running subagents to its right</span>
     <span class="key"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5 14.5 8 8 14.5 1.5 8Z" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>workflow + its agents</span>
     <span class="key"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>+N finished = subagents and workflows that ended</span>
-    <span class="key"><svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>task: its phase (spec, working, delivery, done), title and note; ⚑ = waits for you: a question, or approved in delivery</span>
+    <span class="key"><svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>task: a box with its phase (spec, working, delivery, done), title and note, and inside it the sessions of its roles; ⚑ = waits for you: a question, or approved in delivery</span>
     <span class="key">an ended session is only its node · ⚑ = waits for your permission</span>
-    <span class="key">color = state · click a session = show its terminal</span>
+    <span class="key">color = state: blue works, green is approved or done, red is blocked (a question for you, a permission) · click a session = show its terminal</span>
     <span class="key">wheel = zoom · drag = pan · double-click = fit</span>
       </div>
       </div>
@@ -650,9 +651,11 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
 // ones, and the done ones within the window the Control panel sets).
 // The lead's lane is the first row: its session's node and to its right its running subagents (each with its running
 // children), its running workflows (a diamond with its agents in a grid) and `+N finished` for the subagents and
-// workflows that ended. Every task is a row below: its node (phase, title, ⚑) and to its right the session of
-// each role that works on it (worker, reviewer) with its running subagents. An ended session is only its node. A done
-// task is its node only, muted, after the open ones.
+// workflows that ended. Every task is a box below: its phase, title and ⚑, and inside it the session of each role
+// that works on it (worker, then reviewer) with its running subagents, one handing over to the next. An ended session
+// is only its node. A done task is its box only, after the open ones.
+// The state of a task's box: `running` while a role works, `waiting` with a question for the owner (it is blocked),
+// `approved` in delivery once the reviewer approved it (the owner says Done), `done`, else `idle`.
 
 function dur(seconds) {
   if (typeof seconds !== 'number' || Number.isNaN(seconds)) return '–'
@@ -662,11 +665,11 @@ function dur(seconds) {
   return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`
 }
 
-// The label of a session's state, and the state of its node: `running`, `waiting` (for input or a permission) or
-// `ended`.
+// The label of a session's state, and the state of its node: `running`, `idle` (it waits for input, as a lead does
+// between two wishes), `waiting` (for a permission: it is blocked until the owner answers) or `ended`.
 const SESSION_LABELS = { working: 'working', idle: 'waiting for input', waiting: 'waiting for permission', ended: 'ended' }
 function sessionTone(state) {
-  return state === 'working' ? 'running' : state === 'ended' ? 'ended' : 'waiting'
+  return state === 'working' ? 'running' : state === 'ended' ? 'ended' : state === 'waiting' ? 'waiting' : 'idle'
 }
 
 // The random phase of a node's motion comes from its id, so it stays between data.
@@ -726,18 +729,21 @@ function agentNode(block, session, a, shape) {
 }
 
 // The graph of a lead: `blocks` (the lead's lane, then one per open task, then one per done task, the latest done
-// first) with their nodes and edges, `live` when anything runs, `flag` when anyone waits for the owner, and totals for
-// the summary (`tasks`: the open ones, `done`: the done ones shown).
+// first) with their nodes and edges, `live` when anything runs, `flag` when anyone waits for the owner, `blocked` when
+// what waits stops the work (a question, a permission; an approved task only waits for Done), and totals for the
+// summary (`tasks`: the open ones, `done`: the done ones shown).
 function harnessGraph(state) {
   const blocks = []
   let live = false
   let flag = false
+  let blocked = false
   let sessions = 0
   let running = 0
   const count = (session, agents) => {
     sessions += 1
     live = live || session.state === 'working' || agents.some((a) => a.state === 'running')
     flag = flag || session.state === 'waiting'
+    blocked = blocked || session.state === 'waiting'
     running += agents.filter((a) => a.state === 'running' && a.kind === 'subagent').length
   }
   const lead = state && state.lead ? state.lead : null
@@ -787,31 +793,38 @@ function harnessGraph(state) {
     blocks.push(block)
     const roles = isDone ? [] : Array.isArray(task.sessions) ? task.sessions.filter((x) => x && typeof x === 'object' && x.id != null) : []
     const working = roles.some((x) => x.state === 'working')
-    flag = flag || (!isDone && task.needs_owner === true)
+    const needsOwner = !isDone && task.needs_owner === true
+    const approved = !isDone && task.phase === 'delivery' && task.approved === true
+    flag = flag || needsOwner
+    blocked = blocked || (needsOwner && !approved)
     block.nodes.push({
       id: block.root, kind: 'task', shape: 'task', label: task.title || task.id, taskId: task.id, phase: task.phase ?? null,
       note: task.note ?? null, needsOwner: !isDone && task.needs_owner === true, branch: task.branch ?? null, worktree: task.worktree ?? null,
       done: isDone, doneAt: isDone ? doneAt(task) || null : null,
-      state: isDone ? 'ended' : task.needs_owner === true ? 'waiting' : working ? 'running' : 'ended',
+      state: isDone ? 'done' : approved ? 'approved' : needsOwner ? 'waiting' : working ? 'running' : 'idle',
       stateLabel: `${PHASE_LABELS[task.phase] ?? task.phase ?? '–'}${Number.isInteger(task.iteration) && task.iteration > 1 ? ` · iteration ${task.iteration}` : ''}${task.phase === 'delivery' && task.approved === true ? ' · approved' : ''}${!isDone && task.needs_owner === true ? ' · ⚑' : ''}`,
       block: block.id, seed: seedOf(block.root),
     })
+    // The sessions of its roles are inside its box, in their order; one hands the task over to the next.
+    let before = null
     for (const session of roles) {
       const { agents, children } = childrenOf(session)
       count(session, agents)
       const top = children.get(session.id) || []
       const runningTop = top.filter((a) => a.state === 'running')
-      const node = sessionNode(session, task.title || task.id, block, top.length - runningTop.length)
+      const node = { ...sessionNode(session, task.title || task.id, block, top.length - runningTop.length), inTask: true }
       const members = session.state === 'ended' ? [] : runningTop.map((a) => agentNode(block, session, a, a.kind === 'workflow' ? 'arc' : 'detail'))
       block.nodes.push(node, ...members)
-      block.edges.push({ from: block.root, to: node.id, type: 'launch' }, ...members.map((m) => ({ from: node.id, to: m.id, type: 'child' })))
+      if (before) block.edges.push({ from: before, to: node.id, type: 'handover' })
+      block.edges.push(...members.map((m) => ({ from: node.id, to: m.id, type: 'child' })))
       block.clusters.push({ kind: 'subagent', root: node.id, members: members.map((m) => m.id) })
+      before = node.id
     }
   }
   const nodes = blocks.flatMap((b) => b.nodes)
   for (const n of nodes) n.r = nodeRadius(n)
   return {
-    blocks, live, flag, nodes, edges: blocks.flatMap((b) => b.edges),
+    blocks, live, flag, blocked, nodes, edges: blocks.flatMap((b) => b.edges),
     totals: { tasks: tasks.length, done: done.length, sessions, running },
   }
 }
@@ -842,14 +855,16 @@ function nodeLines(n) {
   if (n.kind === 'group') {
     lines.below.push(line(n.label, FONTS.small, 'muted'))
   } else if (n.kind === 'task') {
-    // A tile, as in the harness: its title, `<phase> · <branch>`, and the note (what waits for the lead).
+    // The head of its box: its title, `<phase> · <branch>`, and the note (what waits for the lead).
     lines.rows = [line(shorten(n.label, 34), FONTS.label, 'text'),
       line(n.branch ? `${n.stateLabel} · ${shorten(n.branch, 34)}` : n.stateLabel, FONTS.mono, 'tone')]
-    if (n.note) lines.rows.push(line(shorten(n.note, 40), FONTS.tiny, n.needsOwner ? 'blocked' : 'muted'))
-  } else if (n.kind === 'session' && n.role && n.role !== 'lead') {
-    // A worker or reviewer under its task's tile says what it does: its task, then its role and state, to its right.
-    lines.right.push(line(shorten(n.label, 34), FONTS.label, 'text'), line(`${n.role} · ${n.stateLabel}`, FONTS.tiny, 'tone'))
-    if (n.finished) lines.right.push(line(`+${n.finished} finished`, FONTS.tiny, 'muted'))
+    // What waits for the owner: red when the work stands on it (a question), the box's green once it is approved.
+    if (n.note) lines.rows.push(line(shorten(n.note, 40), FONTS.tiny, n.needsOwner ? (n.state === 'approved' ? 'tone' : 'blocked') : 'muted'))
+  } else if (n.kind === 'session' && n.inTask) {
+    // A worker or reviewer inside its task's box: its role above it, its state below.
+    lines.above.push(line(n.role || 'session', FONTS.label, 'text'))
+    lines.below.push(line(n.stateLabel, FONTS.tiny, 'tone'))
+    if (n.finished) lines.below.push(line(`+${n.finished} finished`, FONTS.tiny, 'muted'))
   } else if (n.kind === 'session') {
     lines.above.push(line(n.stateLabel, FONTS.mono, 'tone'), line(shorten(n.label, 40), FONTS.title, 'text'))
     if (n.finished) lines.below.push(line(`+${n.finished} finished`, FONTS.tiny, 'muted'))
@@ -863,9 +878,9 @@ function nodeLines(n) {
   return lines
 }
 
-const TILE = { MIN_W: 140, PAD_X: 9, PAD_Y: 7, RADIUS: 8, GAP: 16 }
+const TILE = { MIN_W: 140, PAD_X: 9, PAD_Y: 7, RADIUS: 8, GAP: 16, IN_X: 16, IN_GAP: 44, IN_TOP: 6, IN_BOTTOM: 10 }
 
-// The size of a task's tile: its widest row and its rows with their padding.
+// The size of the head of a task's box: its widest row and its rows with their padding.
 function tileSize(n, measure) {
   const rows = nodeLines(n).rows || []
   const flag = n.needsOwner ? measure(' ⚑', fontCss(FONTS.label)) : 0
@@ -903,11 +918,10 @@ function nodeBox(n, measure) {
   }
 }
 
-// The layout of the graph (pure; text widths come from `measure(text, css)`): the blocks one under another, each a row
-// with its root (the lead's session or a task) at the left and its clusters (a subagent or a role's session with its
-// children to its right, a workflow with its agents in a grid under it, `+N finished`) to its right, wrapped at
-// `width`. Returns `{ width, natural, nodes: Map(id → {x, y,
-// box}), bounds }`.
+// The layout of the graph (pure; text widths come from `measure(text, css)`): the lead's lane, a row with its session
+// at the left and its clusters (a subagent with its children to its right, a workflow with its agents in a grid under
+// it, `+N finished`) to its right, wrapped at `width`; under it the tasks, a box each around the sessions of its roles.
+// Returns `{ width, natural, nodes: Map(id → {x, y, box}), bounds }`; the box of a task is its whole box.
 function blockLayout(graph, measure, width) {
   const nodes = new Map()
   const byId = new Map(graph.nodes.map((n) => [n.id, n]))
@@ -980,18 +994,23 @@ function blockLayout(graph, measure, width) {
     })
     y = bottom + LANE.ROW_GAP
   }
-  // The tasks side by side, as in the harness: a column each, its tile on top and the sessions of its roles below it,
-  // each with its running subagents to its right; the columns wrap at `width`.
+  // The tasks side by side, a box each: its head (title, phase, note) at the top left and under it, inside the box,
+  // the sessions of its roles in a row, each with its running subagents to its right; the boxes wrap at `width`.
   const columns = graph.blocks.filter((b) => b.kind === 'task').map((block) => {
-    const tile = box(block.root)
-    const rows = block.clusters.map((c) => {
-      const parts = [c.root, ...c.members].map(box)
-      return { c, parts, w: parts.reduce((sum, b) => sum + b.l + b.r, 0) + (parts.length - 1) * 14,
-        h: Math.max(...parts.map((b) => b.u)) + Math.max(...parts.map((b) => b.d)), up: Math.max(...parts.map((b) => b.u)) }
+    const head = box(block.root)
+    const parts = block.clusters.map((c) => {
+      const boxes = [c.root, ...c.members].map(box)
+      return { c, boxes, w: boxes.reduce((sum, b) => sum + b.l + b.r, 0) + (boxes.length - 1) * 14,
+        up: Math.max(...boxes.map((b) => b.u)), down: Math.max(...boxes.map((b) => b.d)) }
     })
-    const w = Math.max(tile.l + tile.r, ...rows.map((r) => 18 + r.w))
-    const h = tile.u + tile.d + rows.reduce((sum, r) => sum + TILE.GAP + r.h, 0)
-    return { block, tile, rows, w, h }
+    const headW = head.l + head.r
+    const headH = head.u + head.d
+    const insideW = parts.reduce((sum, r) => sum + r.w, 0) + Math.max(0, parts.length - 1) * TILE.IN_GAP
+    const up = Math.max(0, ...parts.map((r) => r.up))
+    const down = Math.max(0, ...parts.map((r) => r.down))
+    const w = Math.max(headW, parts.length ? insideW + 2 * TILE.IN_X : 0)
+    const h = headH + (parts.length ? TILE.IN_TOP + up + down + TILE.IN_BOTTOM : 0)
+    return { block, parts, w, h, headH, up }
   })
   let x = LANE.MARGIN
   let rowH = 0
@@ -1001,20 +1020,16 @@ function blockLayout(graph, measure, width) {
       y += rowH + LANE.ROW_GAP
       rowH = 0
     }
-    // The tile on top, the sessions under its left edge with their text to the right.
-    nodes.set(col.block.root, { x: x + col.tile.l, y: y + col.tile.u, box: col.tile })
-    const inset = x + 18
-    let top = y + col.tile.u + col.tile.d
-    for (const r of col.rows) {
-      top += TILE.GAP
-      const lineY = top + r.up
-      let px = inset
+    nodes.set(col.block.root, { x: x + col.w / 2, y: y + col.h / 2, box: { l: col.w / 2, r: col.w / 2, u: col.h / 2, d: col.h / 2 } })
+    const lineY = y + col.headH + TILE.IN_TOP + col.up
+    let px = x + TILE.IN_X
+    for (const r of col.parts) {
       ;[r.c.root, ...r.c.members].forEach((id, i) => {
-        const b = r.parts[i]
+        const b = r.boxes[i]
         nodes.set(id, { x: px + b.l, y: lineY, box: b })
         px += b.l + b.r + 14
       })
-      top += r.h
+      px += TILE.IN_GAP - 14
     }
     natural = Math.max(natural, x + col.w + LANE.MARGIN)
     rowH = Math.max(rowH, col.h)
@@ -1032,8 +1047,13 @@ function edgeCurve(e, layout, graph) {
   const b = layout.nodes.get(e.to)
   if (!a || !b) return null
   const from = graph.nodes.find((n) => n.id === e.from)
-  // From a task's tile straight down to the session under it.
-  if (from && from.kind === 'task') return [b.x, a.y, b.x, a.y, b.x, b.y, b.x, b.y]
+  // From one role's session to the next, inside the task's box: from ring to ring, so its arrow shows.
+  if (e.type === 'handover') {
+    const to = graph.nodes.find((n) => n.id === e.to)
+    const x0 = a.x + visualRadius(from) + 2
+    const x1 = b.x - visualRadius(to) - 4
+    return [x0, a.y, x0, a.y, x1, b.y, x1, b.y]
+  }
   if (from && from.kind === 'workflow') return [a.x, a.y, a.x, a.y + (b.y - a.y) * 0.6, b.x, b.y - (b.y - a.y) * 0.6, b.x, b.y]
   if (Math.abs(a.y - b.y) < 1) return [a.x, a.y, a.x, a.y, b.x, b.y, b.x, b.y]
   const mid = (a.x + b.x) / 2
@@ -1125,7 +1145,8 @@ const graphView = (() => {
   let view = { k: 1, tx: 0, ty: 0 }
   let viewMode = 'open'
   let hover = null
-  let mouse = [0, 0]
+  // Where the pointer is over the canvas; `null` while it is elsewhere.
+  let mouse = null
   let raf = 0
   let moving = false
   let drag = null
@@ -1138,7 +1159,7 @@ const graphView = (() => {
 
   function readColors() {
     const style = getComputedStyle(document.documentElement)
-    for (const name of ['card', 'inset', 'text', 'muted', 'accent', 'blocked', 'grid']) C[name] = style.getPropertyValue(`--${name}`).trim()
+    for (const name of ['card', 'inset', 'text', 'muted', 'accent', 'blocked', 'ready', 'grid']) C[name] = style.getPropertyValue(`--${name}`).trim()
     SANS = style.getPropertyValue('--sans').trim() || SANS
     MONO = style.getPropertyValue('--mono').trim() || MONO
   }
@@ -1147,7 +1168,8 @@ const graphView = (() => {
     const v = parseInt(h.length === 3 ? h.replace(/./g, '$&$&') : h, 16)
     return `rgba(${(v >> 16) & 255}, ${(v >> 8) & 255}, ${v & 255}, ${alpha})`
   }
-  const tone = (n) => (n.state === 'running' ? C.accent : n.state === 'waiting' ? C.blocked : C.muted)
+  // Blue works, red is blocked (a question for the owner, a permission), green is approved or done; the rest is quiet.
+  const tone = (n) => (n.state === 'running' ? C.accent : n.state === 'waiting' ? C.blocked : n.state === 'approved' || n.state === 'done' ? C.ready : C.muted)
   // The width of a line in screen pixels, whatever the scale.
   const px = (width) => width / view.k
   const kmin = () => fitTransform(layout.bounds, W, H).k / 2
@@ -1210,7 +1232,8 @@ const graphView = (() => {
   const isLive = (e) => e.b.state === 'running'
 
   function pos(n, time) {
-    return [n.bx, n.by + (n.state === 'running' && moving ? Math.sin(time * 1.1 + n.seed) * 2 : 0)]
+    // A task's box stands still: the sessions inside it move.
+    return [n.bx, n.by + (n.state === 'running' && n.kind !== 'task' && moving ? Math.sin(time * 1.1 + n.seed) * 2 : 0)]
   }
 
   function put(text, x, y, font, color, align = 'center') {
@@ -1238,7 +1261,7 @@ const graphView = (() => {
     const live = isLive(e)
     let color = rgba(C.muted, 0.32)
     let width = 1
-    if (e.type === 'launch') { color = rgba(C.muted, 0.55); width = 1.5 }
+    if (e.type === 'launch' || e.type === 'handover') { color = rgba(C.muted, 0.55); width = 1.5 }
     if (live) { color = rgba(C.accent, 0.6); width = 2 }
     ctx.save()
     ctx.beginPath()
@@ -1277,23 +1300,31 @@ const graphView = (() => {
     const off = moving ? (time * 6) % step : 0
     for (let x = -step + off; x < W; x += step) for (let y = 0; y < H; y += step) ctx.fillRect(x, y, 1.5, 1.5)
     ctx.setTransform(dpr * view.k, 0, 0, dpr * view.k, dpr * view.tx, dpr * view.ty)
+    // The boxes of the tasks under everything: their sessions and the edges between them are inside.
+    for (const n of graph.nodes) if (n.kind === 'task' && layout.nodes.has(n.id)) drawTask(n, ...pos(n, time), time)
     for (const e of edges) drawEdge(e, time)
-    for (const n of graph.nodes) if (layout.nodes.has(n.id)) drawAgent(n, ...pos(n, time), time)
+    for (const n of graph.nodes) if (n.kind !== 'task' && layout.nodes.has(n.id)) drawAgent(n, ...pos(n, time), time)
   }
 
-  // A task's tile, as in the harness: its phase's colour, rows inside, ⚑ when it waits for the lead; it breathes while
-  // its role works.
+  // The size of a task's box in the layout.
+  function taskSize(n) {
+    const at = layout.nodes.get(n.id)
+    return { w: at.box.l + at.box.r, h: at.box.u + at.box.d }
+  }
+
+  // A task's box: its state's colour, its rows at the top left, ⚑ when it waits for the owner, the sessions of its
+  // roles inside it; its border breathes while a role works.
   function drawTask(n, x, y, time) {
     const col = tone(n)
-    const { w, h } = tileSize(n, (text, font) => { ctx.font = font; return ctx.measureText(text).width })
-    // A done task is muted: no one works on it any more.
+    const { w, h } = taskSize(n)
+    // A done task is quieter: no one works on it any more.
     ctx.save()
-    if (n.done) ctx.globalAlpha = 0.5
+    if (n.done) ctx.globalAlpha = 0.65
     ctx.beginPath()
     ctx.roundRect(x - w / 2, y - h / 2, w, h, TILE.RADIUS)
     ctx.fillStyle = C.card
     ctx.fill()
-    ctx.fillStyle = rgba(col, n.state === 'ended' ? 0.08 : 0.16)
+    ctx.fillStyle = rgba(col, n.state === 'idle' ? 0.06 : 0.1)
     ctx.fill()
     const pulse = n.state === 'running' && moving ? 0.5 + 0.5 * Math.sin(time * 3.1) : 1
     ctx.lineWidth = px(n === hover ? 3 : n.state === 'running' ? 1.5 + 1.5 * pulse : 1.5)
@@ -1309,7 +1340,8 @@ const graphView = (() => {
       ctx.textBaseline = 'middle'
       ctx.fillText(row.text, x - w / 2 + TILE.PAD_X, mid)
       if (i === 0 && n.needsOwner) {
-        ctx.fillStyle = C.blocked
+        // Red when the work stands on the owner's answer; an approved task only waits for Done.
+        ctx.fillStyle = col
         ctx.textAlign = 'right'
         ctx.fillText('⚑', x + w / 2 - TILE.PAD_X, mid)
       }
@@ -1319,10 +1351,6 @@ const graphView = (() => {
   }
 
   function drawAgent(n, x, y, time) {
-    if (n.kind === 'task') {
-      drawTask(n, x, y, time)
-      return
-    }
     const col = tone(n)
     const v = visualRadius(n)
     if (n.state === 'running' && moving) {
@@ -1356,8 +1384,6 @@ const graphView = (() => {
       ctx.lineTo(x, y + v)
       ctx.lineTo(x - v, y)
       ctx.closePath()
-    } else if (n.kind === 'task') {
-      ctx.roundRect(x - v, y - v, 2 * v, 2 * v, v * 0.35)
     } else {
       ctx.arc(x, y, n.r, 0, Math.PI * 2)
     }
@@ -1473,20 +1499,23 @@ const graphView = (() => {
     if (!layout || !graph) return null
     const time = performance.now() / 1000
     const [wx, wy] = toWorld(view, mx, my)
+    // A session inside a task's box before the box.
     for (const n of graph.nodes) {
-      if (!layout.nodes.has(n.id)) continue
+      if (n.kind === 'task' || !layout.nodes.has(n.id)) continue
       const [x, y] = pos(n, time)
-      if (n.kind === 'task') {
-        const { w, h } = tileSize(n, (text, font) => { ctx.font = font; return ctx.measureText(text).width })
-        if (Math.abs(x - wx) < w / 2 + 4 / view.k && Math.abs(y - wy) < h / 2 + 4 / view.k) return n
-        continue
-      }
       if (Math.hypot(x - wx, y - wy) < visualRadius(n) + 7 / view.k) return n
+    }
+    for (const n of graph.nodes) {
+      if (n.kind !== 'task' || !layout.nodes.has(n.id)) continue
+      const [x, y] = pos(n, time)
+      const { w, h } = taskSize(n)
+      if (Math.abs(x - wx) < w / 2 + 4 / view.k && Math.abs(y - wy) < h / 2 + 4 / view.k) return n
     }
     return null
   }
+  // The node under the pointer and its tip; none while the pointer is not over the canvas (Fit pressed, new data).
   function refreshHover() {
-    hover = pick(mouse[0], mouse[1])
+    hover = mouse ? pick(mouse[0], mouse[1]) : null
     if (hover) showTip(hover, mouse[0], mouse[1])
     else tip.hidden = true
   }
@@ -1566,6 +1595,7 @@ const graphView = (() => {
     if (!raf) repaint()
   })
   canvas.addEventListener('mouseleave', () => {
+    mouse = null
     hover = null
     tip.hidden = true
     if (!raf) repaint()
@@ -1591,7 +1621,7 @@ const graphView = (() => {
       $('graph-empty').hidden = next.blocks.length > 0
       relayout()
       hover = graph.nodes.find((n) => n.id === hoverId) || null
-      if (hover && layout && layout.nodes.has(hover.id)) showTip(hover, mouse[0], mouse[1])
+      if (hover && mouse && layout && layout.nodes.has(hover.id)) showTip(hover, mouse[0], mouse[1])
       else tip.hidden = true
       repaint()
     },
@@ -3182,6 +3212,8 @@ const filesPart = (() => {
     if (event.button !== 0 || splitDrag) return
     const available = splitAvailable()
     if (splitMode !== 'split' || available <= 0) return
+    // The drag selects nothing of what it passes over.
+    event.preventDefault()
     $('split-handle').setPointerCapture(event.pointerId)
     splitDrag = { id: event.pointerId, y: event.clientY, start: splitRatio, available, ratio: undefined }
     $('split').classList.add('resizing')
@@ -4873,7 +4905,9 @@ function renderHeader(graph) {
   const session = current.session
   const header = $('header')
   header.classList.toggle('active', graph.live)
-  header.classList.toggle('attention', graph.flag)
+  // Red only when the work stands on the owner: a question or a permission. An approved task waits for Done, in green.
+  header.classList.toggle('attention', graph.blocked)
+  $('h-flag').classList.toggle('calm', graph.flag && !graph.blocked)
   $('h-name').textContent = lead.name || lead.id || 'Lead'
   $('h-state').hidden = !session
   $('h-state').textContent = session ? sessionLabel(session) : ''
