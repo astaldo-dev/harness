@@ -22,9 +22,12 @@ from panel import main as panel_main
 
 # A stand-in for Codex CLI. `exec` names a session and says something; as a worker it hands its task over when
 # FAKE_CODEX_HANDS_OVER is set, as a reviewer it approves it. FAKE_CODEX_REFUSES: it names no session and fails.
+# `queue` notes what it was given and ends with FAKE_CODEX_QUEUE_EXIT. In a terminal it stays for FAKE_CODEX_STAYS
+# seconds.
 FAKE_CODEX = """#!/bin/sh
+if [ "$1" = queue ]; then echo "$*" >> "$FAKE_CODEX_LOG"; exit "${FAKE_CODEX_QUEUE_EXIT:-0}"; fi
 echo "${HARNESS_ROLE:-} ${HARNESS_TASK:-} ${HARNESS_LEAD:-} ${HARNESS_INSIDE:-} $1" >> "$FAKE_CODEX_LOG"
-[ "$1" = exec ] || exit 3
+[ "$1" = exec ] || { sleep "${FAKE_CODEX_STAYS:-0}"; exit 3; }
 if [ -n "${FAKE_CODEX_REFUSES:-}" ]; then echo "not logged in" >&2; exit 1; fi
 echo '{"type":"thread.started","thread_id":"0199a213-'"$HARNESS_ROLE"'"}'
 echo '{"type":"item.started","item":{"type":"command_execution","command":"make test"}}'
@@ -275,8 +278,8 @@ class SessionsTest(TempCase):
         self.assertEqual([agent["label"] for agent in named["agents"]], ["count_a", "count_b", "inner"])
 
 
-class RunTest(TempCase):
-    """A role in Codex with the harness as its parent: in a terminal, and in the background."""
+class RoleCase(TempCase):
+    """A lead in Codex with a task, the stand-in for Codex CLI and the `harness` command on the PATH."""
 
     def setUp(self):
         super().setUp()
@@ -316,6 +319,10 @@ class RunTest(TempCase):
 
     def session(self, role):
         return (self.store.task(self.task).get("sessions") or {}).get(role) or {}
+
+
+class RunTest(RoleCase):
+    """A role in Codex with the harness as its parent: in a terminal, and in the background."""
 
     def test_a_worker_and_a_reviewer_run_in_the_background_one_after_the_other(self):
         os.environ["FAKE_CODEX_HANDS_OVER"] = "1"
@@ -411,6 +418,84 @@ class RunTest(TempCase):
         self.assertTrue(sessions_lib.held(session["mark"]) is False, "the mark goes with the session")
         self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(self.base))
         self.assertEqual(self.ran(), [f"lead  {self.lead} codex --sandbox"])
+
+
+class WakeTest(RoleCase):
+    """A lead in Codex that sits idle is told of the notes that wait for it."""
+
+    def note(self, title):
+        note = self.store.new_note(title)["id"]
+        self.store.send_note(note, self.lead)
+        return note
+
+    def queued(self):
+        return [line for line in self.ran() if line.startswith("queue ")]
+
+    def test_an_idle_lead_is_told_once_of_the_notes_that_wait_and_again_of_another(self):
+        now = [0.0]
+        waker = cli.Waker(self.store, agents.Codex(), self.lead, clock=lambda: now[0])
+        first = self.note("RAM usage")
+        self.assertFalse(waker.look(), "no session of the lead is known")
+        self.store.set_session("lead", self.lead, "lead", {"role": "lead", "agent": "codex", "pid": 1})
+        cli.hook(self.store, "session-start", {"HARNESS_LEAD": self.lead, "HARNESS_ROLE": "lead"},
+                 json.dumps({"session_id": "0199a213-lead"}))
+        self.store.update_session("lead", self.lead, "lead", {"turn": "working"})
+        self.assertFalse(waker.look(), "one that works is told by its Stop hook")
+        self.assertEqual(self.queued(), [])
+        self.store.update_session("lead", self.lead, "lead", {"turn": "idle"})
+        self.assertTrue(waker.look())
+        told = f"queue --thread 0199a213-lead --message 1 note from the owner waits for you: run `harness note inbox {self.lead}`."
+        self.assertEqual(self.queued(), [told])
+        self.assertFalse(waker.look(), "it was told of that note")
+        self.note("Slow tests")
+        self.assertTrue(waker.look())
+        self.assertIn("2 notes from the owner wait for you", self.queued()[-1])
+        # Once it read them none waits; a later note is told of again, also one sent a second time.
+        self.store.deliver_notes(self.lead)
+        self.assertFalse(waker.look())
+        self.assertEqual(waker.told, set())
+        self.store.send_note(first, self.lead)
+        self.assertTrue(waker.look())
+        self.assertEqual(len(self.queued()), 3)
+
+    def test_a_telling_that_failed_is_tried_again_later(self):
+        now = [0.0]
+        waker = cli.Waker(self.store, agents.Codex(), self.lead, clock=lambda: now[0])
+        self.store.set_session("lead", self.lead, "lead", {"role": "lead", "agent": "codex", "pid": 1,
+                                                           "session": "0199a213-lead", "turn": "idle"})
+        self.note("RAM usage")
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_QUEUE_EXIT": "1"}):
+            self.assertFalse(waker.look())
+            self.assertFalse(waker.look())
+        self.assertEqual(len(self.queued()), 1, "not at every look")
+        self.assertFalse(waker.look(), "not before its time")
+        now[0] = cli.WAKE_S
+        self.assertTrue(waker.look())
+        self.assertEqual(len(self.queued()), 2)
+        # An agent that takes no message from outside is not told: its lead waits for its notes itself.
+        self.note("Slow tests")
+        self.assertFalse(cli.Waker(self.store, agents.Claude(), self.lead).look())
+        with mock.patch.object(agents.Codex, "program", "no-such-codex"):
+            self.assertFalse(cli.Waker(self.store, agents.Codex(), self.lead).look())
+
+    def test_the_harness_that_stays_with_a_lead_tells_it(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        self.note("RAM usage")
+        real = subprocess.Popen
+
+        def popen(line, **kwargs):
+            # What its hooks note once it runs: which session it is, and that its first turn ended.
+            started = real(line, **kwargs)
+            self.store.update_session("lead", self.lead, "lead", {"session": "0199a213-lead", "turn": "idle"})
+            return started
+
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_STAYS": "1"}), mock.patch("subprocess.Popen", side_effect=popen), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            cli.main(["run", "lead", self.lead])
+        self.assertEqual(len(self.queued()), 1, self.ran())
+        self.assertIn("--thread 0199a213-lead", self.queued()[0])
 
 
 class PanelAgentsTest(TempCase):

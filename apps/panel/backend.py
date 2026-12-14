@@ -1252,6 +1252,11 @@ class Agent:
     # How the notes of the owner reach a lead of the agent, said in its first message.
     notes = ""
 
+    def wake(self, session: str, text: str) -> list[str] | None:
+        """The command that gives `text` to session `session` from outside, which starts a turn of one that sits
+        idle; `None` when the agent has none."""
+        return None
+
     def plugin_files(self, version: str) -> dict[str, str]:
         raise NotImplementedError
 
@@ -1372,8 +1377,8 @@ class Codex(Agent):
     supervised = True
     # Codex keeps git's folder read-only in its sandbox, also the one of a worktree: a commit there fails.
     commits = False
-    notes = ('Notes of the owner reach you when you end a turn: a hook tells you then to run `harness note inbox '
-             '"$HARNESS_LEAD"`. Do not run `harness note wait`: it would hold your turn.')
+    notes = ('Notes of the owner reach you when you end a turn or sit idle: the harness tells you then to run '
+             '`harness note inbox "$HARNESS_LEAD"`. Do not run `harness note wait`: it would hold your turn.')
 
     # The events of the plugin's hooks and what `harness hook` is run with for each.
     HOOKS = {"SessionStart": "session-start", "UserPromptSubmit": "prompt", "Stop": "stop"}
@@ -1450,6 +1455,11 @@ class Codex(Agent):
         if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
             return event["thread_id"] or None
         return None
+
+    def wake(self, session: str, text: str) -> list[str]:
+        """`codex queue` leaves the message for the session; the session in its terminal takes it when it is idle and
+        starts a turn with it (Codex CLI 0.177.4)."""
+        return [self.program, "queue", "--thread", session, "--message", text]
 
     def attach(self, session: str) -> list[str]:
         """Opens session `session`, which ended its turn, in this terminal."""

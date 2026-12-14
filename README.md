@@ -102,7 +102,8 @@ supports two:
   the state of the harness, and ask nobody. The sandbox keeps git's folder
   read-only, so a worker does not commit: the harness commits its work to
   the task's branch when the task is handed over. A lead in Codex gets its
-  notes when it ends a turn or starts, not while it sits idle. The cockpit
+  notes when it starts, ends a turn or sits idle: the harness that stays
+  with it then leaves its session a message, which starts a turn. The cockpit
   shows the subagents a session spawned (those of a lead once you trusted
   the hooks).
 
