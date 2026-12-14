@@ -66,6 +66,7 @@ from .tasks import git, make_worktree, move, note_from, prompt_for, refuse_in_ta
 
 HERE = Path(__file__).resolve().parent.parent
 WAIT_S = 2.0  # how often `harness note wait` looks for a note
+WAKE_S = 30.0  # how long telling an idle lead of its notes may take, and how long after a failure it is tried again
 
 
 def version() -> str:
@@ -132,6 +133,12 @@ def wait_for_notes(store: Store, lead: str) -> list[dict]:
             time.sleep(WAIT_S)
 
 
+def notes_wait(count: int, lead: str) -> str:
+    """What a lead is told of the notes that wait for it, without the full stop."""
+    return (f"{count} note{'s' if count > 1 else ''} from the owner wait{'' if count > 1 else 's'} for you: run "
+            f"`harness note inbox {lead}`")
+
+
 def stop_check(store: Store, env, hook_input: str) -> dict | None:
     """What the Stop hook of the plugin says when an agent ends its turn: `None` lets it stop; else a block, with
     why, naming the lead (a command with `$HARNESS_LEAD` in it may need the owner's approval). Only a lead
@@ -150,9 +157,7 @@ def stop_check(store: Store, env, hook_input: str) -> dict | None:
     waits = agents.of_lead(store.lead(lead)).waits_for_notes
     waiting = store.waiting_notes(lead)
     if waiting:
-        count = len(waiting)
-        reason = (f"{count} note{'s' if count > 1 else ''} from the owner wait{'' if count > 1 else 's'} for you: run "
-                  f"`harness note inbox {lead}`")
+        reason = notes_wait(len(waiting), lead)
         reason += (f", then keep `harness note wait {lead}` running in the background (Bash with run_in_background)."
                    if waits else ".")
     elif waits and not store.someone_waits(lead):
@@ -283,10 +288,43 @@ def attach(store: Store, task_id: str, role: str | None) -> None:
         raise HarnessError(f"{line[0]} cannot start: {error}") from error
 
 
+class Waker:
+    """Tells a lead that sits idle of the notes that wait for it, in an agent that takes a message from outside
+    (`Agent.wake`): the Stop hook tells only a lead that ends a turn. It tells once of the notes that wait and again
+    when another comes; a telling that failed is tried again after `WAKE_S`."""
+
+    def __init__(self, store: Store, agent, lead: str, clock=time.monotonic):
+        self.store, self.agent, self.lead, self.clock = store, agent, lead, clock
+        self.told = set()  # the notes that wait and the lead was told of
+        self.after = 0.0  # when it may be told again after a telling that failed
+
+    def look(self) -> bool:
+        """Tells the lead when it is to be told; whether it was."""
+        waiting = {note["id"] for note in self.store.waiting_notes(self.lead)}
+        self.told &= waiting
+        session = self.store.lead(self.lead).get("session")
+        session = session if isinstance(session, dict) else {}
+        if waiting <= self.told or session.get("turn") != "idle" or not session.get("session") or self.clock() < self.after:
+            return False
+        line = self.agent.wake(session["session"], notes_wait(len(waiting), self.lead) + ".")
+        if not line:
+            return False
+        try:
+            done = subprocess.run(line, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=WAKE_S, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            done = False
+        if not done:
+            self.after = self.clock() + WAKE_S
+            return False
+        self.told |= waiting
+        return True
+
+
 def supervise(store: Store, agent, role: str, ref: str, line: list[str], env: dict) -> int:
     """Runs `line`, a role of an agent that runs in a sandbox, in this terminal and stays with it: holds the mark
-    that the session runs, and starts what the role asks for and may not start itself (`serve_starts`). The exit code
-    of the agent."""
+    that the session runs, starts what the role asks for and may not start itself (`serve_starts`), and tells a lead
+    that sits idle of the notes that wait for it (`Waker`). The exit code of the agent."""
     kind = "lead" if role == "lead" else "task"
     with store.running(ref, role) as mark:
         store.set_session(kind, ref, role, {"role": role, "agent": agent.name, "pid": os.getpid(), "mark": str(mark)})
@@ -297,13 +335,15 @@ def supervise(store: Store, agent, role: str, ref: str, line: list[str], env: di
         except OSError as error:
             raise HarnessError(f"{line[0]} cannot start: {error}") from error
         ended = threading.Event()
+        steps = [lambda: serve_starts(store)] + ([Waker(store, agent, ref).look] if role == "lead" else [])
 
         def look():
             while not ended.wait(background.SERVE_S):
-                try:
-                    serve_starts(store)
-                except Exception:  # noqa: BLE001 - the role goes on whatever a start does
-                    pass
+                for step in steps:
+                    try:
+                        step()
+                    except Exception:  # noqa: BLE001 - the role goes on whatever a start or a note does
+                        pass
 
         looking = threading.Thread(target=look, daemon=True)
         looking.start()

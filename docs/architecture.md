@@ -120,8 +120,16 @@ agent, so a lead gets its notes so:
   the agent up.
 - A lead that runs in Codex CLI runs no such wait (it would hold its turn):
   the Stop hook tells it of the notes that wait when it ends a turn, and
-  never asks it to start the wait. One that sits idle gets them with its
-  next turn.
+  never asks it to start the wait. One that sits idle is told by the
+  harness that stays with it (`harness run lead`, see Roles and agents):
+  every 2 s it looks whether notes wait while the lead's turn is over, and
+  then leaves the session a message, `codex queue --thread <session>
+  --message "<n> notes from the owner wait for you: run harness note inbox
+  <lead>."`, which the session in its terminal takes and starts a turn
+  with (Codex CLI 0.177.4). It tells once of the notes that wait and again
+  when another comes; a telling that failed is tried again after 30 s. It
+  knows the session and its turns from the hooks, so a lead whose hooks the
+  owner did not trust gets its notes only when it starts.
 - So that a lead does not forget to start it again, the plugin has a
   **Stop hook**: when an agent ends its turn it runs
   `harness note check-stop` (hidden). In a lead (`HARNESS_LEAD` set,
