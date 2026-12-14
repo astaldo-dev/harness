@@ -348,7 +348,9 @@ def run_role(store: Store, role: str, ref: str) -> int:
 
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="harness", description="The leads and tasks of the Panesmith harness.")
-    sub = top.add_subparsers(dest="command", required=True)
+    # `hook` and `background-run` are the harness's own: the usage does not name them.
+    sub = top.add_subparsers(dest="command", required=True,
+                             metavar="{status,lead,task,settings,note,attach,run,version}")
 
     status = sub.add_parser("status", help="leads and tasks")
     status.add_argument("--json", action="store_true")
