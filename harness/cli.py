@@ -330,7 +330,7 @@ def run_role(store: Store, role: str, ref: str) -> int:
     agent = agents.of_lead(store.lead(ref)) if role == "lead" else agents.of_task(store, store.task(ref))
     text, folder, env = prompt_for(store, role, ref)
     os.chdir(folder)
-    line = agent.command(role, text, background.roots_of(store, None if role == "lead" else folder))
+    line = agent.command(role, text, background.roots_of(store))
     if agent.supervised:
         return supervise(store, agent, role, ref, line, env)
     session = {"role": role, "agent": agent.name, "pid": os.getpid()}

@@ -98,9 +98,11 @@ supports two:
   (`agents/codex/`) brings hooks that tell the harness what the session does
   and tell a lead of the notes that wait for it; Codex runs the hooks of a
   plugin only once you trusted them (`/hooks` in Codex). Workers and
-  reviewers run in Codex's sandbox: they write in the task's worktree, its
-  repository and the state of the harness, and ask nobody. A lead in Codex
-  gets its notes when it ends a turn or starts, not while it sits idle.
+  reviewers run in Codex's sandbox: they write in the task's worktree and
+  the state of the harness, and ask nobody. The sandbox keeps git's folder
+  read-only, so a worker does not commit: the harness commits its work to
+  the task's branch when the task is handed over. A lead in Codex gets its
+  notes when it ends a turn or starts, not while it sits idle.
 
 `agents` in `panesmith-harness.json` names the plugin of each agent, and
 Panesmith adds it to the agents the user connected when it installs or

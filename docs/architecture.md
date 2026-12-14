@@ -186,8 +186,8 @@ harness reads the role itself and stays the parent of the session:
   (`running/<lead>.lead.lock`). How much the lead may do without asking is
   the owner's own setting of Codex.
 - A worker or reviewer runs as `codex exec --json --sandbox workspace-write
-  -c approval_policy="never" --add-dir <state> --add-dir <git's folder of the
-  repository> ...`, to the end of its turn, by a process of the harness that
+  -c approval_policy="never" --add-dir <state> ...`, to the end of its turn,
+  by a process of the harness that
   stays with it (`background.run`, the hidden `harness background-run`,
   started on its own). It keeps the events of the session
   (`tasks/<task>/<role>.jsonl`), notes the session it names
@@ -197,7 +197,14 @@ harness reads the role itself and stays the parent of the session:
 - A command a role runs is in its sandbox (`HARNESS_INSIDE` is set), where
   neither an agent starts nor a worktree is made. `harness task phase` there
   only moves the task and asks for the start (`start` of the task);
-  `tasks.serve_starts` makes the worktree and starts the role. It is run,
+  `tasks.serve_starts` makes the worktree and starts the role.
+- The sandbox keeps git's own folder read-only, also the one of a worktree
+  and whatever folders are added to it (Codex CLI 0.177.4), so a worker in
+  Codex does not commit (its first message says so). Whoever starts the
+  reviewer commits first what the worker left in the task's folder, to the
+  branch it is on, with the task's title as the message
+  (`tasks.commit_work`); a commit git refuses becomes a question on the
+  task. It is run,
   every 2 s, by each harness that stays with a role and by the control
   panel.
 - `harness attach <task>` shows what a role does while it works (from its

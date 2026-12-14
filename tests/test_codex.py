@@ -30,7 +30,8 @@ echo '{"type":"thread.started","thread_id":"0199a213-'"$HARNESS_ROLE"'"}'
 echo '{"type":"item.started","item":{"type":"command_execution","command":"make test"}}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"The tests pass."}}'
 case "$HARNESS_ROLE" in
-  worker) [ -z "${FAKE_CODEX_HANDS_OVER:-}" ] || harness task phase "$HARNESS_TASK" delivery >/dev/null || exit 9 ;;
+  worker) echo "retry twice" > retry.txt
+          [ -z "${FAKE_CODEX_HANDS_OVER:-}" ] || harness task phase "$HARNESS_TASK" delivery >/dev/null || exit 9 ;;
   reviewer) harness task approve "$HARNESS_TASK" --note "it meets the spec" >/dev/null || exit 9 ;;
 esac
 echo '{"type":"turn.completed"}'
@@ -41,8 +42,10 @@ exit "${FAKE_CODEX_EXIT:-0}"
 def repository() -> str:
     folder = tempfile.mkdtemp()
     subprocess.run(["git", "-C", folder, "init", "-q", "-b", "main"], check=True)
-    subprocess.run(["git", "-C", folder, "-c", "user.email=t@x.test", "-c", "user.name=t", "commit", "-q",
-                    "--allow-empty", "-m", "init"], check=True)
+    # The harness commits the work of a worker of Codex, as the owner of the repository.
+    for key, value in (("user.email", "t@x.test"), ("user.name", "t")):
+        subprocess.run(["git", "-C", folder, "config", key, value], check=True)
+    subprocess.run(["git", "-C", folder, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
     return folder
 
 
@@ -82,10 +85,10 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(codex.command("lead", None)[-2], "-c")
 
     def test_a_role_in_the_background_writes_only_its_folders_and_asks_nobody(self):
-        line = agents.Codex().exec("worker", "Work on task retry.", ["/state", "/repo/.git"])
+        line = agents.Codex().exec("worker", "Work on task retry.", ["/state"])
         self.assertEqual(line[:6], ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write"])
         self.assertEqual(line[6:8], ["-c", 'approval_policy="never"'])
-        self.assertEqual(line[8:12], ["--add-dir", "/state", "--add-dir", "/repo/.git"])
+        self.assertEqual(line[8:10], ["--add-dir", "/state"])
         self.assertEqual(line[-1], "Work on task retry.")
         self.assertEqual(agents.Codex().started({"type": "thread.started", "thread_id": "0199"}), "0199")
         self.assertIsNone(agents.Codex().started({"type": "turn.started"}))
@@ -266,7 +269,13 @@ class RunTest(TempCase):
         out = io.StringIO()
         cli.follow(self.session("worker"), out)
         self.assertEqual(out.getvalue().splitlines(), ["$ make test", "The tests pass."])
-        self.assertTrue(Path(worktree).is_dir())
+        # The worker cannot commit in Codex's sandbox: the harness committed its work before the reviewer started.
+        self.assertIn("Do not commit", cli.prompt_for(self.store, "worker", self.task)[0])
+        log = subprocess.run(["git", "-C", worktree, "log", "--format=%s", f"main..harness/{self.task}"],
+                             capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(log, ["Retry failed charges"])
+        self.assertEqual(subprocess.run(["git", "-C", worktree, "status", "--porcelain"], capture_output=True, text=True).stdout, "")
+        self.assertEqual((Path(worktree) / "retry.txt").read_text(), "retry twice\n")
         with mock.patch("os.execvp") as opened, mock.patch("os.chdir") as moved:
             cli.attach(self.store, self.task, "worker")
         self.assertEqual(opened.call_args.args[1], ["codex", "resume", "0199a213-worker"])

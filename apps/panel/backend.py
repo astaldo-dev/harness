@@ -1102,6 +1102,8 @@ class Agent:
     panesmith = ""
     # The harness stays the parent of a role (the agent keeps no background sessions and runs in a sandbox).
     supervised = False
+    # A worker of the agent commits its work itself; else the harness does when the task is handed over.
+    commits = True
     # A lead of the agent keeps `harness note wait` running in the background, which wakes it when a note comes.
     waits_for_notes = False
     # How the notes of the owner reach a lead of the agent, said in its first message.
@@ -1215,7 +1217,9 @@ class Codex(Agent):
     Codex has no way to start a session as a named agent and keeps no background sessions, so the harness reads the
     role itself and stays the parent of the session: `command` in a terminal, `exec` in the background, whose events
     (JSON lines) the harness keeps (`harness.background`). A role in the background works in Codex's sandbox with
-    the task's folder, `roots` and nothing else to write to, and asks nobody.
+    the task's folder, `roots` and nothing else to write to, and asks nobody. The sandbox keeps git's own folder
+    read-only whatever is added to it, so a worker does not commit: the harness outside commits its work when the
+    task is handed over (`harness.tasks.commit_work`).
     """
 
     name = "codex"
@@ -1223,6 +1227,8 @@ class Codex(Agent):
     title = "Codex CLI"
     panesmith = "codex"
     supervised = True
+    # Codex keeps git's folder read-only in its sandbox, also the one of a worktree: a commit there fails.
+    commits = False
     notes = ('Notes of the owner reach you when you end a turn: a hook tells you then to run `harness note inbox '
              '"$HARNESS_LEAD"`. Do not run `harness note wait`: it would hold your turn.')
 
@@ -1352,6 +1358,8 @@ Codex CLI keeps none, and a command a role of Codex runs is in its sandbox, wher
 
 - `start` from inside such a role only asks for the start (`Store.ask_start`); whoever of the harness runs outside
   starts it (`serve`): the harness that runs the role (below), and the Control panel.
+- a worker in Codex cannot commit (its sandbox keeps git's folder read-only), so the one who starts its reviewer
+  commits its work first (`harness.tasks.commit_work`);
 - a role in Codex is run by a process of the harness that stays for as long as the role works (`run`, the hidden
   `harness background-run`, started on its own, away from the one who asked): it runs `codex exec`, keeps its events
   (`tasks/<task>/<role>.jsonl`), notes the session and holds the mark that it runs, starts what the role asks for,
@@ -1401,21 +1409,9 @@ def role_env(agent, role: str, env: dict) -> dict:
     return clean_env({**env, agents.ROLE_ENV: role, agents.INSIDE_ENV: agent.name})
 
 
-def roots_of(store: Store, folder: str | None) -> list[Path]:
-    """The folders a role that works in `folder` writes besides it: the state of the harness, and git's own folder
-    of its repository (a commit writes there; for a worktree it is in the repository the worktree is of)."""
-    roots = [store.root]
-    if folder:
-        try:
-            done = subprocess.run(["git", "-C", folder, "rev-parse", "--git-common-dir"], capture_output=True,
-                                  text=True, check=False, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            done = None
-        if done is not None and done.returncode == 0 and done.stdout.strip():
-            common = (Path(folder) / done.stdout.strip()).resolve()
-            if common not in roots:
-                roots.append(common)
-    return roots
+def roots_of(store: Store) -> list[Path]:
+    """The folders a role writes besides the one it works in: the state of the harness (`harness task ...`)."""
+    return [store.root]
 
 
 def log_path(store: Store, task_id: str, role: str) -> Path:
@@ -1490,7 +1486,7 @@ def run(store: Store, role: str, task_id: str, token: str, prompt_for, serve) ->
     nothing to keep: what went wrong is the last line of the error output."""
     agent = agents.of_task(store, store.task(task_id))
     text, folder, env = prompt_for(store, role, task_id)
-    line = agent.exec(role, text, roots_of(store, folder))
+    line = agent.exec(role, text, roots_of(store))
     log = log_path(store, task_id, role)
     session = None
     last = ""
@@ -1572,8 +1568,9 @@ back to `working` or approves it; then only the owner closes it (`done`) or asks
 reviewer runs with `HARNESS_TASK` in its environment: what only the owner decides (closing a task, opening a done one
 again) is refused there.
 
-A role that runs in a sandbox (Codex CLI) may neither make a worktree nor start an agent: there `move` only moves the
-task and asks for the start, and `serve_starts`, run by the harness outside, makes the worktree and starts the role.
+A role that runs in a sandbox (Codex CLI) may neither make a worktree nor start an agent nor commit: there `move`
+only moves the task and asks for the start, and `serve_starts`, run by the harness outside, makes the worktree,
+commits the work of the worker (`commit_work`) and starts the role.
 """
 
 from __future__ import annotations
@@ -1688,6 +1685,9 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
             + f". When it is done, run `harness task phase {ref} delivery`."
             + iteration_text(task)
         )
+        if not agents.of_task(store, task).commits:
+            text += (" Do not commit: your sandbox keeps git's folder read-only. The harness commits what is in "
+                     "your folder to the branch when you hand the task over.")
         if note and note != request:
             text += f" The lead's answer: {note}"
     else:
@@ -1705,11 +1705,38 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
 
 def start_role(store: Store, task_id: str) -> str | None:
     """Starts the role of the task's phase in the background (`harness.background`): its session, or `None` when
-    nothing starts (no role in that phase, or `HARNESS_NO_AUTOSTART`)."""
+    nothing starts (no role in that phase, or `HARNESS_NO_AUTOSTART`) or it was only asked for (from inside a
+    sandbox). Before a reviewer, the work of a worker that does not commit is committed (`commit_work`)."""
     role = ROLE_OF_PHASE.get(store.task(task_id).get("phase"))
     if role is None or not background.enabled():
         return None
+    if role == "reviewer" and not agents.inside():
+        # What the worker left uncommitted, where the worker of its agent does not commit.
+        try:
+            commit_work(store, task_id)
+        except HarnessError as error:
+            store.ask_owner(task_id, f"The work of the worker could not be committed: {error}")
+            raise
     return background.start(store, role, task_id, prompt_for)
+
+
+def commit_work(store: Store, task_id: str) -> bool:
+    """Commits what the worker left in the task's folder, on the branch it is on, for an agent whose worker does not
+    commit (`commits`): everything there, as git's own rules of the repository take it, with the task's title as
+    the message. Whether something was committed. A commit git refuses is the owner's to see."""
+    task = store.task(task_id)
+    folder = task.get("worktree") or task.get("repo")
+    if not folder or not Path(folder).is_dir() or agents.of_task(store, task).commits:
+        return False
+    if run_git(folder, "rev-parse", "--is-inside-work-tree").returncode != 0:
+        return False
+    if not git(folder, "status", "--porcelain"):
+        return False
+    git(folder, "add", "-A")
+    number = iteration_of(task)
+    message = task["title"] + (f" (iteration {number})" if number > 1 else "")
+    git(folder, "commit", "-q", "-m", message, "-m", f"Task {task_id} of the Panesmith harness, by its worker.")
+    return True
 
 
 def serve_starts(store: Store) -> None:
@@ -1728,7 +1755,7 @@ def serve_starts(store: Store) -> None:
                 except HarnessError as error:
                     store.ask_owner(task_id, f"The worker did not start: {error}")
                     continue
-            background.start(store, role, task_id, prompt_for)
+            start_role(store, task_id)
         except HarnessError:
             continue
 
@@ -2231,7 +2258,7 @@ ROLES['lead'] = '---\ndescription: Plans the work with the owner, writes a spec 
 
 ROLES['reviewer'] = '---\ndescription: Reviews the change of one task against its spec and either sends it back with what to fix or approves it for the owner, who closes it. Changes no files. Runs in the background; nobody talks to it.\nwrites: no\n---\n\nYou are a **reviewer**. You check the change of one task; you change nothing.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec and the change on the task\'s branch against its base\n  (both are in your first message).\n- Report only what you can show: a line, a failing run, a broken case.\n- When something must change, send the task back with what to fix:\n  `harness task phase <task> working --note "<what to fix>"`. Its worker\n  starts again by itself.\n- When it meets the spec, approve it, with what you checked in short:\n  `harness task approve <task> --note "<what you checked>"`. The task then\n  waits for the owner, who closes it or asks for another iteration. Never\n  mark it `done` yourself: only the owner does.\n- In a later iteration your first message says what it was to do; check\n  that too, against the spec.\n\n## Your limits\n\n- You edit no file and commit nothing.\n- A choice only the owner makes goes to the lead:\n  `harness task ask <task> "<the choice>"`.\n\n## Make it yours\n\nAdd what you check in your projects: correctness, security, tests, the\nrules of your repositories.\n'
 
-ROLES['worker'] = '---\ndescription: Does one task in its worktree as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its worktree, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s worktree.\n- Commit your work on the task\'s branch.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same worktree\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the worktree.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
+ROLES['worker'] = '---\ndescription: Does one task in its worktree as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its worktree, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s worktree.\n- Commit your work on the task\'s branch, unless your first message says\n  the harness does it for you.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same worktree\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the worktree.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
 
 
 def load():

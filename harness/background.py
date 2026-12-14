@@ -9,6 +9,8 @@ Codex CLI keeps none, and a command a role of Codex runs is in its sandbox, wher
 
 - `start` from inside such a role only asks for the start (`Store.ask_start`); whoever of the harness runs outside
   starts it (`serve`): the harness that runs the role (below), and the Control panel.
+- a worker in Codex cannot commit (its sandbox keeps git's folder read-only), so the one who starts its reviewer
+  commits its work first (`harness.tasks.commit_work`);
 - a role in Codex is run by a process of the harness that stays for as long as the role works (`run`, the hidden
   `harness background-run`, started on its own, away from the one who asked): it runs `codex exec`, keeps its events
   (`tasks/<task>/<role>.jsonl`), notes the session and holds the mark that it runs, starts what the role asks for,
@@ -58,21 +60,9 @@ def role_env(agent, role: str, env: dict) -> dict:
     return clean_env({**env, agents.ROLE_ENV: role, agents.INSIDE_ENV: agent.name})
 
 
-def roots_of(store: Store, folder: str | None) -> list[Path]:
-    """The folders a role that works in `folder` writes besides it: the state of the harness, and git's own folder
-    of its repository (a commit writes there; for a worktree it is in the repository the worktree is of)."""
-    roots = [store.root]
-    if folder:
-        try:
-            done = subprocess.run(["git", "-C", folder, "rev-parse", "--git-common-dir"], capture_output=True,
-                                  text=True, check=False, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            done = None
-        if done is not None and done.returncode == 0 and done.stdout.strip():
-            common = (Path(folder) / done.stdout.strip()).resolve()
-            if common not in roots:
-                roots.append(common)
-    return roots
+def roots_of(store: Store) -> list[Path]:
+    """The folders a role writes besides the one it works in: the state of the harness (`harness task ...`)."""
+    return [store.root]
 
 
 def log_path(store: Store, task_id: str, role: str) -> Path:
@@ -147,7 +137,7 @@ def run(store: Store, role: str, task_id: str, token: str, prompt_for, serve) ->
     nothing to keep: what went wrong is the last line of the error output."""
     agent = agents.of_task(store, store.task(task_id))
     text, folder, env = prompt_for(store, role, task_id)
-    line = agent.exec(role, text, roots_of(store, folder))
+    line = agent.exec(role, text, roots_of(store))
     log = log_path(store, task_id, role)
     session = None
     last = ""

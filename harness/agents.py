@@ -92,6 +92,8 @@ class Agent:
     panesmith = ""
     # The harness stays the parent of a role (the agent keeps no background sessions and runs in a sandbox).
     supervised = False
+    # A worker of the agent commits its work itself; else the harness does when the task is handed over.
+    commits = True
     # A lead of the agent keeps `harness note wait` running in the background, which wakes it when a note comes.
     waits_for_notes = False
     # How the notes of the owner reach a lead of the agent, said in its first message.
@@ -205,7 +207,9 @@ class Codex(Agent):
     Codex has no way to start a session as a named agent and keeps no background sessions, so the harness reads the
     role itself and stays the parent of the session: `command` in a terminal, `exec` in the background, whose events
     (JSON lines) the harness keeps (`harness.background`). A role in the background works in Codex's sandbox with
-    the task's folder, `roots` and nothing else to write to, and asks nobody.
+    the task's folder, `roots` and nothing else to write to, and asks nobody. The sandbox keeps git's own folder
+    read-only whatever is added to it, so a worker does not commit: the harness outside commits its work when the
+    task is handed over (`harness.tasks.commit_work`).
     """
 
     name = "codex"
@@ -213,6 +217,8 @@ class Codex(Agent):
     title = "Codex CLI"
     panesmith = "codex"
     supervised = True
+    # Codex keeps git's folder read-only in its sandbox, also the one of a worktree: a commit there fails.
+    commits = False
     notes = ('Notes of the owner reach you when you end a turn: a hook tells you then to run `harness note inbox '
              '"$HARNESS_LEAD"`. Do not run `harness note wait`: it would hold your turn.')
 
