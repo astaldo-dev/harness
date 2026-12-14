@@ -220,9 +220,10 @@ harness: for Claude Code `claude plugin marketplace add <folder>` (a
 marketplace that is there counts as done), `claude plugin marketplace
 update panesmith-harness`, `claude plugin install harness@panesmith-harness
 --scope user` and `claude plugin update harness@panesmith-harness --scope
-user`; for Codex CLI `codex plugin marketplace add <folder>`, `codex plugin
-marketplace upgrade panesmith-harness` and `codex plugin add
-harness@panesmith-harness`. Claude Code keeps a copy of each version it
+user`; for Codex CLI `codex plugin marketplace add <folder>` and `codex
+plugin add harness@panesmith-harness`, which takes the version in the
+folder now (Codex CLI 0.177.4 keeps one copy,
+`~/.codex/plugins/cache/panesmith-harness/harness/<version>`). Claude Code keeps a copy of each version it
 installed in `~/.claude/plugins/cache` and replaces it only for a new
 version, hence the fingerprint and the update (Claude Code 2.1.339 reads a
 plugin of a local marketplace from its folder instead). A session reads its
