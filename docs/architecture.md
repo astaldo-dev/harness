@@ -6,6 +6,7 @@ All state is in one folder: `$HARNESS_STATE`, else
 `$XDG_STATE_HOME/panesmith-harness`, else `~/.local/state/panesmith-harness`.
 
 - `leads/<lead>.json`: `id`, `name`, `dir` (the folder the lead works in),
+  `agent` (the agent it and its tasks run in, `null` for the default one),
   `created` and `session`, the agent session of the lead.
 - `tasks/<task>/task.json`: `id`, `title`, `lead`, `phase`, `repo`, `base`,
   `branch`, `worktree`, `note`, `needs_owner`, `created`, `updated`,
@@ -15,8 +16,12 @@ All state is in one folder: `$HARNESS_STATE`, else
   for it: `reviewer` or `owner`), `approved` (its reviewer approved it in
   `delivery`), `reopened` (a done task opened again, until it moves on) and
   `sessions`, the agent session of each role (`worker`, `reviewer`) that
-  runs or ran last on it.
+  runs or ran last on it, and `start`, the role asked to be started on it
+  from inside a sandbox, until the harness outside starts it.
 - `tasks/<task>/spec.md`: what the task is to do.
+- `tasks/<task>/<role>.jsonl`: the events of the role's last run in the
+  background in Codex CLI, and `<role>.err`, what the process that ran it
+  said.
 - `notes/<note>.json`: a note of the owner (`note-<8 hex digits>`): `id`,
   `title` (1 to 200 characters), `body` (at most 20 000), `color` (`yellow`,
   `pink`, `blue`, `green`, `purple` or `orange`), `state`, `created`,
@@ -25,6 +30,8 @@ All state is in one folder: `$HARNESS_STATE`, else
 - `worktrees/<task>`: the worktree of a task, on branch `harness/<task>`.
 - `waits/<lead>.lock`: locked (shared) by `harness note wait` while it waits
   for the lead's notes; the lock ends with its process, however it ends.
+- `running/<lead or task>.<role>.lock`: locked (shared) by the harness
+  while it runs that role in Codex CLI; the lock ends with its process.
 - `settings.json`: the settings of the whole harness: `done_days`, how many
   days (1 to 3650) a done task still shows in the control panel and the
   cockpits, or `null` for all of them; 30 without the file.
@@ -37,8 +44,11 @@ Worktrees, branches, running sessions and the lead's layout stay.
 Removing a lead also puts its notes that are not resolved back to `draft`,
 sent to no one.
 
-A session is `{"role", "agent", "pid"}` and nothing more. The harness keeps
-no metrics, durations or token counts.
+A session is `{"role", "agent", "pid"}`, or in the background `{"role",
+"agent", "session", "background"}`; one the harness runs in Codex CLI also
+has its `mark` (the lock above), what the hooks noted (`session`,
+`transcript`, `turn`) and, in the background, its `log` and `run`. Nothing
+more: the harness keeps no metrics, durations or token counts.
 
 Every write holds a lock on the folder (`flock` on `.lock`) and replaces
 its file atomically, so the windows, the agents and the owner can use the
@@ -104,9 +114,14 @@ removed in any state.
 Panesmith types only into a terminal whose shell waits, never into a running
 agent, so a lead gets its notes so:
 
-- A lead that runs keeps `harness note wait "$HARNESS_LEAD"` running in the
-  background (its role says so). It looks every 2 s; when a note waits, it
-  delivers it, prints it and ends, which wakes the agent up.
+- A lead that runs in Claude Code keeps `harness note wait "$HARNESS_LEAD"`
+  running in the background (its first message says so). It looks every
+  2 s; when a note waits, it delivers it, prints it and ends, which wakes
+  the agent up.
+- A lead that runs in Codex CLI runs no such wait (it would hold its turn):
+  the Stop hook tells it of the notes that wait when it ends a turn, and
+  never asks it to start the wait. One that sits idle gets them with its
+  next turn.
 - So that a lead does not forget to start it again, the plugin has a
   **Stop hook**: when an agent ends its turn it runs
   `harness note check-stop` (hidden). In a lead (`HARNESS_LEAD` set,
@@ -115,8 +130,9 @@ agent, so a lead gets its notes so:
   keep the wait running; else, when no `harness note wait` holds the lead's
   `waits/<lead>.lock`, start it in the background. It never holds an agent
   twice in a row (`stop_hook_active`), says nothing anywhere else (the
-  plugin is the user's, so the hook runs in every session of Claude Code)
-  and never fails: whatever goes wrong, it ends with 0 and says nothing.
+  plugin is the user's, so the hook runs in every session of the agent)
+  and never fails: whatever goes wrong, it ends with 0 and says nothing
+  (in Codex CLI `{}`, which its Stop hook is to answer with).
 - A lead that does not run is started by Notes: `harness run lead <lead>` in
   its terminal (named by the lead's id) while only a shell waits there, else
   in a new terminal of that name in the lead's folder. Its first message
@@ -130,49 +146,93 @@ recorded session, a live process, the terminal it runs under.
 
 ## Roles and agents
 
-`harness run <role> <lead or task>` records the session, moves into the
-lead's folder or the task's worktree, sets `HARNESS_LEAD` and
-`HARNESS_TASK` and replaces itself with the agent (`exec`). The process of
-the terminal is then the agent's, so its pid finds the agent's session.
+A lead has its agent (`agent` of the lead: `claude` or `codex`; without one
+`$HARNESS_AGENT`, else `claude`), and its tasks run in the same one. The
+control panel asks Panesmith which agents the user connected and which have
+the plugin of the harness (`agents`), and lets the owner choose the agent
+of a new lead only among more than one; with one, the lead runs in it.
 
-The agent is `$HARNESS_AGENT`, else `claude`. An adapter
-(`harness/agents.py`) has:
+`harness run <role> <lead or task>` moves into the lead's folder or the
+task's worktree, sets `HARNESS_LEAD` and `HARNESS_TASK` and starts the
+agent. An adapter (`harness/agents.py`) has:
 
-- `install_files(target, version, harness)`: the roles in the agent's format,
-  with hooks that call `harness`;
-- `install_commands(target)` and `uninstall_commands()`: what registers
-  them with the agent;
-- `command(role, prompt)`: the command line that starts a role in a
+- `plugin_files(version)`: the plugin of the harness in the agent's form,
+  which `dev/agents.py` writes into `agents/<agent>/`;
+- `command(role, prompt, roots)`: the command line that starts a role in a
   terminal (the lead);
-- `background(role, prompt, name)`, `started(output)` and `attach(session)`:
-  a role in the agent's background sessions (workers and reviewers).
+- what starts a role in the background (workers and reviewers) and
+  `attach(session)`, which shows it.
 
 **Claude Code:** the roles become the agents `lead`, `worker` and
 `reviewer` of the plugin `harness` in the local marketplace
 `panesmith-harness`; a role with `writes: no` gets
 `disallowedTools: Edit, Write, NotebookEdit`. A role starts as
-`claude --agent harness:<role> "<first message>"`; a worker or reviewer as
-`claude --bg --name <role>-<task> --agent harness:<role> --permission-mode auto
+`claude --agent harness:<role> "<first message>"`, and `harness run`
+replaces itself with it (`exec`): the process of the terminal is the
+agent's, so its pid finds the agent's session. A worker or reviewer starts
+as `claude --bg --name <role>-<task> --agent harness:<role> --permission-mode auto
 "<first message>"`, which `harness task phase` runs when the task moves to
 `working` or `delivery` (`harness/tasks.py`, `harness/background.py`). What keeps one from
 starting becomes a question on the task for the lead.
 
+**Codex CLI** has no way to start a session as a named agent, keeps no
+background sessions, and runs what its session runs in a sandbox. So the
+harness reads the role itself and stays the parent of the session:
+
+- A role starts as `codex --add-dir <state> -c developer_instructions=<the
+  role> "<first message>"`: the role is the developer instructions of the
+  session, and the state of the harness a folder it may write. `harness run`
+  stays as its parent (`cli.supervise`) and holds a mark while it runs
+  (`running/<lead>.lead.lock`). How much the lead may do without asking is
+  the owner's own setting of Codex.
+- A worker or reviewer runs as `codex exec --json --sandbox workspace-write
+  -c approval_policy="never" --add-dir <state> --add-dir <git's folder of the
+  repository> ...`, to the end of its turn, by a process of the harness that
+  stays with it (`background.run`, the hidden `harness background-run`,
+  started on its own). It keeps the events of the session
+  (`tasks/<task>/<role>.jsonl`), notes the session it names
+  (`thread.started`) and holds the mark `running/<task>.<role>.lock`. A role
+  that ends with an error, or ends its turn and leaves its task where it
+  was, becomes a question on the task for the owner.
+- A command a role runs is in its sandbox (`HARNESS_INSIDE` is set), where
+  neither an agent starts nor a worktree is made. `harness task phase` there
+  only moves the task and asks for the start (`start` of the task);
+  `tasks.serve_starts` makes the worktree and starts the role. It is run,
+  every 2 s, by each harness that stays with a role and by the control
+  panel.
+- `harness attach <task>` shows what a role does while it works (from its
+  events), and opens its session (`codex resume <session>`) once its turn
+  ended.
+- The plugin (`agents/codex/`, a marketplace in
+  `.agents/plugins/marketplace.json`) has three hooks, each
+  `harness hook <event>` (hidden), which note on the session of the role
+  (`HARNESS_ROLE`) what the windows show: `SessionStart` its id and
+  transcript, `UserPromptSubmit` that it works, `Stop` that its turn ended.
+  The Stop hook also holds a lead while notes wait for it (see Notes).
+  Codex runs the hooks of a plugin once the owner trusted them (`/hooks`);
+  without them a lead shows as idle while it runs.
+
 The plugin's version is `VERSION` and a fingerprint of all else it holds
 (`0.1.0+<12 hex digits>`): a changed role, or a hook that calls another
-`harness`, is a new version. `harness agent install` writes the plugin,
-then runs `claude plugin marketplace add <target>` (a marketplace that is
-there counts as done), `claude plugin marketplace update panesmith-harness`,
-`claude plugin install harness@panesmith-harness --scope user` and
-`claude plugin update harness@panesmith-harness --scope user`. Claude Code
-keeps a copy of each version it installed in `~/.claude/plugins/cache` and
-replaces it only for a new version, hence the fingerprint and the update
-(Claude Code 2.1.339 reads a plugin of a local marketplace from its folder
-instead, which the install has just written). Each command
-succeeds when nothing changed, so installing again is safe. A session reads
-its role when it starts: after an update of the harness run
-`harness agent install` and restart the leads that run.
+`harness`, is a new version. Panesmith adds the plugin to the agents the
+user connected, with each agent's own command and never with code of the
+harness: for Claude Code `claude plugin marketplace add <folder>` (a
+marketplace that is there counts as done), `claude plugin marketplace
+update panesmith-harness`, `claude plugin install harness@panesmith-harness
+--scope user` and `claude plugin update harness@panesmith-harness --scope
+user`; for Codex CLI `codex plugin marketplace add <folder>`, `codex plugin
+marketplace upgrade panesmith-harness` and `codex plugin add
+harness@panesmith-harness`. Claude Code keeps a copy of each version it
+installed in `~/.claude/plugins/cache` and replaces it only for a new
+version, hence the fingerprint and the update (Claude Code 2.1.339 reads a
+plugin of a local marketplace from its folder instead). A session reads its
+role when it starts: after an update of the harness restart the leads that
+run.
 
-The plugin's `hooks/hooks.json` has the Stop hook of the notes (see Notes).
+The backend of the control panel starts roles too, and runs as a copy
+without `roles/` beside it: `dev/bundle.py` puts the roles into it as
+texts, and the process that stays with a role it starts is the backend
+itself (`backend.py background-run ...`).
 
 ## In Panesmith
 

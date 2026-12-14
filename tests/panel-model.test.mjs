@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/panel/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote }`, model)
+vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, agentChoice, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
@@ -101,4 +101,12 @@ test('removing a lead counts its done tasks outside the window too', () => {
   const removal = plain(model.api.removalOf(state, 'l1'))
   assert.deepEqual(removal, { id: 'l1', name: 'Billing', tasks: 1, open: 0 })
   assert.equal(model.api.removalText(removal), '1 task, 0 not done')
+})
+
+test('the owner chooses the agent of a new lead only among more than one', () => {
+  const choice = (agents) => plain(model.api.agentChoice({ agents }))
+  assert.deepEqual(choice(undefined), { choose: false, agents: [] })
+  assert.deepEqual(choice([{ id: 'codex', title: 'Codex CLI' }]), { choose: false, agents: [{ id: 'codex', title: 'Codex CLI' }] })
+  assert.deepEqual(choice([{ id: 'claude', title: 'Claude Code' }, { id: 'codex' }, { title: 'no id' }]),
+    { choose: true, agents: [{ id: 'claude', title: 'Claude Code' }, { id: 'codex', title: 'codex' }] })
 })

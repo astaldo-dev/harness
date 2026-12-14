@@ -7,6 +7,7 @@ import sys
 import types
 
 SOURCES = {}
+ROLES = {}
 
 SOURCES['harness.store'] = r'''"""The state of the harness: leads and their tasks, as JSON files.
 
@@ -24,6 +25,12 @@ Everything lives under one folder, `state_dir()`:
   -> `delivered` -> `resolved`.
 - `waits/<lead>.lock`: locked (shared) while `harness note wait` waits for the
   notes of the lead, so the lead's Stop hook knows whether it runs.
+- `running/<lead or task>.<role>.lock`: locked (shared) by the harness while it runs a role of an agent it stays the parent of
+  (Codex CLI), so the windows know whether that session still runs.
+
+A lead has its `agent` (`claude`, `codex`; without one the default, `harness.agents.default_name`); its tasks run in
+the same agent. A task has `start`, the role to start on it, while one who may not start it (a role of an agent that
+runs in a sandbox) asked for it: whoever of the harness runs outside starts it (`harness.background.serve`).
 
 A task goes `spec` -> `working` -> `delivery` -> `done`. In `delivery` its reviewer checks the change: it sends the
 task back to `working` with what to fix, or approves it (`approved`), and then the task waits for the owner, who
@@ -249,13 +256,17 @@ class Store:
                 continue
         return sorted(found, key=lambda lead: lead.get("created", 0))
 
-    def new_lead(self, name: str, folder: str | None = None) -> dict:
+    def new_lead(self, name: str, folder: str | None = None, agent: str | None = None) -> dict:
+        """A new lead; `agent` is the agent it and its tasks run in (`None`: the default one)."""
         name = check_title(name)
+        if agent is not None and not ID.match(agent):
+            raise HarnessError(f"no agent {agent!r}")
         with self.locked():
             lead = {
                 "id": f"lead-{secrets.token_hex(3)}",
                 "name": name,
                 "dir": str(Path(folder).expanduser().resolve()) if folder else None,
+                "agent": agent,
                 "created": now(),
                 "layout": None,
                 "session": None,
@@ -377,6 +388,7 @@ class Store:
             if current == "done" and phase != "done":
                 raise HarnessError(f"task {task} is done; harness task reopen {task} --note \"<what to do>\" opens it "
                                    "again")
+            record.pop("start", None)  # a role asked for in the phase before is not started any more
             if phase != current and phase not in NEXT.get(current, set()):
                 allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
                 raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
@@ -470,6 +482,60 @@ class Store:
                 write_json(self.lead_path(ref), record)
         else:
             self.update_task(ref, lambda record: record.setdefault("sessions", {}).__setitem__(role, session))
+
+    def update_session(self, kind: str, ref: str, role: str, change: dict) -> None:
+        """Adds `change` to the session of `role` on lead or task `ref`, when it has one."""
+        if kind == "lead":
+            with self.locked():
+                record = self.lead(ref)
+                if isinstance(record.get("session"), dict):
+                    record["session"].update(change)
+                    write_json(self.lead_path(ref), record)
+        else:
+            def merge(record: dict) -> None:
+                session = (record.get("sessions") or {}).get(role)
+                if isinstance(session, dict):
+                    session.update(change)
+
+            self.update_task(ref, merge)
+
+    def running_path(self, ref: str, role: str) -> Path:
+        if not ID.match(ref) or role not in ROLES:
+            raise HarnessError(f"no session of {role!r} on {ref!r}")
+        return self.root / "running" / f"{ref}.{role}.lock"
+
+    @contextlib.contextmanager
+    def running(self, ref: str, role: str):
+        """Holds, while the block runs, the mark that the session of `role` on lead or task `ref` runs (a shared lock
+        on `running/<ref>.<role>.lock`, which ends with the process however it ends); the path of the mark."""
+        path = self.running_path(ref, role)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            yield path
+
+    # -- starting a role for one who may not ----------------------------------------------------------------------------
+
+    def ask_start(self, task: str, role: str) -> dict:
+        """Asks for `role` to be started on task `task` by whoever of the harness runs outside a sandbox."""
+        return self.update_task(task, lambda record: record.__setitem__("start", role))
+
+    def claim_starts(self) -> list[tuple[str, str]]:
+        """The roles asked to be started, each `(task, role)`, taken: no one else gets them."""
+        claimed = []
+        with self.locked():
+            for path in sorted((self.root / "tasks").glob("*/task.json")):
+                try:
+                    record = read_task(path)
+                except HarnessError:
+                    continue
+                role = record.pop("start", None)
+                if role is None:
+                    continue
+                write_json(path, record)
+                if role in ROLES and isinstance(record.get("id"), str):
+                    claimed.append((record["id"], role))
+        return claimed
 
     # -- settings ----------------------------------------------------------------------------------------------------
 
@@ -657,10 +723,17 @@ session give its subagents and workflows:
 A subagent runs while the session works, its meta has no `finished: true` and its transcript changed in the last
 `ACTIVE_S` seconds. A workflow runs while the session lives and the run has no record; its agent runs while the run
 runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
+
+A role in Codex CLI the harness runs itself, as the parent of the agent: its recorded session has the mark the harness
+holds while it runs (`mark`, a file locked for as long as that process lives), and what the hooks of the plugin noted
+of it: its id (`session`) and whether it works (`turn`). In a terminal it is `working` or `idle` by `turn` (`idle`
+without the hooks, which the owner trusts in Codex first); in the background it works until it ends. Codex asks the
+harness nothing and shows it no subagents.
 """
 
 from __future__ import annotations
 
+import fcntl
 import glob
 import json
 import os
@@ -713,6 +786,25 @@ def alive(pid):
     except PermissionError:
         return True
     return True
+
+
+def held(mark):
+    """Whether a process holds the mark at path `mark` (`Store.running`): the session it stands for runs."""
+    if not isinstance(mark, str) or not mark:
+        return False
+    try:
+        handle = open(mark, "r+")
+    except OSError:
+        return False
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
 
 
 def parents():
@@ -789,6 +881,7 @@ class Sessions:
     def __init__(self, clock=time.time):
         self.clock = clock
         self.known = {}  # pid -> the last session seen for it: {"id", "name", "cwd"}
+        self.ran = set()  # the pids of the supervised sessions seen running
 
     def background(self, recorded, live):
         """A background session `{"role", "agent", "session": short id}`: live while the registry has it, else
@@ -813,7 +906,11 @@ class Sessions:
     def session(self, recorded, live):
         """The session of a recorded role: `{"role", "agent", "pid"}` in a terminal, or `{"role", "agent",
         "session"}` in the background; `None` when none was seen for it yet."""
-        if not isinstance(recorded, dict) or recorded.get("agent") != "claude":
+        if not isinstance(recorded, dict):
+            return None
+        if recorded.get("agent") == "codex":
+            return self.supervised(recorded)
+        if recorded.get("agent") != "claude":
             return None
         if recorded.get("background"):
             return self.background(recorded, live)
@@ -830,6 +927,29 @@ class Sessions:
             return None
         return {**seen, "role": recorded.get("role"), "pid": pid, "state": state, "waiting": waiting,
                 "agents": self.agents(seen["id"], state)}
+
+    def supervised(self, recorded):
+        """The session of a role the harness runs itself (Codex CLI): `{"role", "agent", "pid", "mark"}` and what its
+        hooks noted. In the background it shows from its start, `working` until it ends; in a terminal while it runs,
+        and `ended` after for one seen running."""
+        pid = recorded.get("pid")
+        session = recorded.get("session") if isinstance(recorded.get("session"), str) and recorded.get("session") else None
+        running = held(recorded.get("mark"))
+        seen = {"id": session or f"codex-{pid}", "name": None, "cwd": None, "role": recorded.get("role"),
+                "waiting": None, "agents": []}
+        if recorded.get("background"):
+            if session is None:
+                return None
+            return {**seen, "pid": None, "short": session[:8], "background": True,
+                    "state": "working" if running else "ended"}
+        if running:
+            self.ran.add(pid)
+            state = "working" if recorded.get("turn") == "working" else "idle"
+        elif pid in self.ran:
+            state = "ended"
+        else:
+            return None
+        return {**seen, "pid": pid, "state": state}
 
     def agents(self, session, state):
         path = transcript(session)
@@ -885,6 +1005,7 @@ class Sessions:
     def forget(self, pids):
         """Forgets the processes not in `pids`, so the memory does not grow."""
         self.known = {pid: seen for pid, seen in self.known.items() if pid in pids}
+        self.ran &= set(pids)
 '''
 
 SOURCES['harness.agents'] = r'''"""Agents the roles run in, and how the harness starts them.
@@ -893,11 +1014,23 @@ A role (`roles/<role>.md`) is plain Markdown with a short front matter, the
 same for every agent. An adapter turns the roles into what its agent reads
 and says how to start a role:
 
-- `plugin_files(version)` is the plugin of the roles in the agent's form,
+- `plugin_files(version)` is the plugin of the harness in the agent's form,
   which `dev/agents.py` writes into `agents/<agent>/`. Panesmith adds it to
   the agents the user connected, with each agent's own command
   (`agents` in `panesmith-harness.json`).
-- `command(role, prompt)` is the command line that starts the role.
+- `command(role, prompt, roots)` is the command line that starts the role
+  in a terminal; `roots` are the folders it writes besides its own (the
+  state of the harness, the repository of a task's worktree).
+- `attach(session)` shows a background session in a terminal.
+
+Claude Code keeps its background sessions itself (`claude --bg`), so the
+harness starts one and goes: `background`, `started`. Codex CLI has none:
+the harness stays the parent of a role in Codex (`supervised`), in a
+terminal and in the background (`exec`, `harness.background`), and starts
+for it what its sandbox does not let it start.
+
+A lead has its agent, and its tasks run in the same one (`of_lead`,
+`of_task`).
 
 The harness itself never asks an agent anything; it starts it in a terminal
 of Panesmith, where the owner sees and talks to it.
@@ -916,17 +1049,26 @@ from .store import ROLES, HarnessError
 
 HERE = Path(__file__).resolve().parent.parent
 ROLES_DIR = HERE / "roles"
+# The roles as texts, where no `roles/` is beside the code: the backend of an app (`dev/bundle.py` fills it).
+ROLE_TEXTS: dict[str, str] = {}
 
-# The name of the plugin and of its marketplace for Claude Code.
-CLAUDE_MARKETPLACE = "panesmith-harness"
-CLAUDE_PLUGIN = "harness"
+# The name of the plugin and of its marketplace, in every agent.
+MARKETPLACE = "panesmith-harness"
+PLUGIN = "harness"
+
+# What a role of a supervised agent has in its environment: its role, and the agent it runs inside (what it may not
+# start itself, the harness outside starts for it).
+ROLE_ENV = "HARNESS_ROLE"
+INSIDE_ENV = "HARNESS_INSIDE"
 
 
 def read_role(role: str) -> tuple[dict, str]:
     """The front matter (`key: value` lines between `---`) and the body of role `role`."""
     if role not in ROLES:
         raise HarnessError(f"a role is one of {', '.join(ROLES)}")
-    text = (ROLES_DIR / f"{role}.md").read_text(encoding="utf-8")
+    text = ROLE_TEXTS.get(role)
+    if text is None:
+        text = (ROLES_DIR / f"{role}.md").read_text(encoding="utf-8")
     meta: dict = {}
     body = text
     if text.startswith("---\n"):
@@ -946,14 +1088,55 @@ def fingerprint(files: dict[str, str]) -> str:
     return digest.hexdigest()[:12]
 
 
-class Claude:
+def as_json(data: dict) -> str:
+    return json.dumps(data, indent=2) + "\n"
+
+
+class Agent:
+    """What every adapter has."""
+
+    name = ""
+    program = ""
+    title = ""
+    # The id of the agent in Panesmith (`agents` of panesmith-harness.json, the settings).
+    panesmith = ""
+    # The harness stays the parent of a role (the agent keeps no background sessions and runs in a sandbox).
+    supervised = False
+    # A lead of the agent keeps `harness note wait` running in the background, which wakes it when a note comes.
+    waits_for_notes = False
+    # How the notes of the owner reach a lead of the agent, said in its first message.
+    notes = ""
+
+    def plugin_files(self, version: str) -> dict[str, str]:
+        raise NotImplementedError
+
+    def write_files(self, target: Path, version: str) -> list[Path]:
+        """Writes the marketplace with the plugin of the harness into `target`, as it is now; the files written."""
+        if target.exists():
+            shutil.rmtree(target)
+        written = []
+        for name, text in self.plugin_files(version).items():
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
+        return written
+
+
+class Claude(Agent):
     """Claude Code: the roles become the agents of a plugin in a local marketplace."""
 
     name = "claude"
     program = "claude"
+    title = "Claude Code"
+    panesmith = "claude-code"
+    waits_for_notes = True
+    notes = ('Notes of the owner reach you through `harness note wait "$HARNESS_LEAD"`: run it now in the background '
+             "(Bash with run_in_background), and again each time a note came. It ends when a note comes for you and "
+             "prints it; that wakes you up.")
 
     def plugin_dir(self, target: Path) -> Path:
-        return target / "plugins" / CLAUDE_PLUGIN
+        return target / "plugins" / PLUGIN
 
     def stop_hook(self) -> str:
         """The command of the plugin's Stop hook: outside a lead (no `HARNESS_LEAD`, or a worker or reviewer with
@@ -968,23 +1151,19 @@ class Claude:
     def plugin_files(self, version: str) -> dict[str, str]:
         """The files of the marketplace with the plugin, by their path under the target. The plugin's version is
         `version` and a fingerprint of everything else in it, so a changed role is a new version Claude Code takes."""
-        plugin = f"plugins/{CLAUDE_PLUGIN}"
+        plugin = f"plugins/{PLUGIN}"
         files = {
-            ".claude-plugin/marketplace.json": json.dumps(
+            ".claude-plugin/marketplace.json": as_json(
                 {
-                    "name": CLAUDE_MARKETPLACE,
+                    "name": MARKETPLACE,
                     "owner": {"name": "Panesmith harness"},
                     "description": "The roles of the Panesmith harness.",
-                    "plugins": [{"name": CLAUDE_PLUGIN, "source": f"./{plugin}"}],
-                },
-                indent=2,
-            )
-            + "\n",
-            f"{plugin}/hooks/hooks.json": json.dumps(
-                {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": self.stop_hook(), "timeout": 10}]}]}},
-                indent=2,
-            )
-            + "\n",
+                    "plugins": [{"name": PLUGIN, "source": f"./{plugin}"}],
+                }
+            ),
+            f"{plugin}/hooks/hooks.json": as_json(
+                {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": self.stop_hook(), "timeout": 10}]}]}}
+            ),
         }
         for role in ROLES:
             meta, body = read_role(role)
@@ -994,27 +1173,14 @@ class Claude:
                 lines.append("disallowedTools: Edit, Write, NotebookEdit")
             lines.append("---")
             files[f"{plugin}/agents/{role}.md"] = "\n".join(lines) + "\n\n" + body
-        files[f"{plugin}/.claude-plugin/plugin.json"] = json.dumps(
+        files[f"{plugin}/.claude-plugin/plugin.json"] = as_json(
             {
-                "name": CLAUDE_PLUGIN,
+                "name": PLUGIN,
                 "version": f"{version}+{fingerprint(files)}",
                 "description": "Lead, worker and reviewer of the Panesmith harness.",
-            },
-            indent=2,
-        ) + "\n"
+            }
+        )
         return files
-
-    def write_files(self, target: Path, version: str) -> list[Path]:
-        """Writes the marketplace with the plugin of the roles into `target`, as it is now; the files written."""
-        if target.exists():
-            shutil.rmtree(target)
-        written = []
-        for name, text in self.plugin_files(version).items():
-            path = target / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-            written.append(path)
-        return written
 
     # `claude --bg` says `backgrounded · <short id> · <name>`.
     BACKGROUNDED = re.compile(r"backgrounded\W+([0-9a-f]{8})\b")
@@ -1022,7 +1188,7 @@ class Claude:
     def background(self, role: str, prompt: str, name: str) -> list[str]:
         """Starts role `role` as a background session named `name` that works on its own: the owner attaches to it
         (`attach`) when they want to see or talk to it."""
-        return [self.program, "--bg", "--name", name, "--agent", f"{CLAUDE_PLUGIN}:{role}",
+        return [self.program, "--bg", "--name", name, "--agent", f"{PLUGIN}:{role}",
                 "--permission-mode", "auto", prompt]
 
     def started(self, output: str) -> str | None:
@@ -1034,15 +1200,112 @@ class Claude:
         """Shows background session `session` in this terminal."""
         return [self.program, "attach", session]
 
-    def command(self, role: str, prompt: str | None) -> list[str]:
+    def command(self, role: str, prompt: str | None, roots=()) -> list[str]:
         """Starts role `role` as the main session, with `prompt` as the first message."""
-        line = [self.program, "--agent", f"{CLAUDE_PLUGIN}:{role}"]
+        line = [self.program, "--agent", f"{PLUGIN}:{role}"]
         if prompt:
             line.append(prompt)
         return line
 
 
-ADAPTERS = {"claude": Claude()}
+class Codex(Agent):
+    """Codex CLI: a session gets its role as developer instructions when the harness starts it; the plugin brings
+    the hooks that tell the harness of the session (which one it is, whether it works) and hold a lead for its notes.
+
+    Codex has no way to start a session as a named agent and keeps no background sessions, so the harness reads the
+    role itself and stays the parent of the session: `command` in a terminal, `exec` in the background, whose events
+    (JSON lines) the harness keeps (`harness.background`). A role in the background works in Codex's sandbox with
+    the task's folder, `roots` and nothing else to write to, and asks nobody.
+    """
+
+    name = "codex"
+    program = "codex"
+    title = "Codex CLI"
+    panesmith = "codex"
+    supervised = True
+    notes = ('Notes of the owner reach you when you end a turn: a hook tells you then to run `harness note inbox '
+             '"$HARNESS_LEAD"`. Do not run `harness note wait`: it would hold your turn.')
+
+    # The events of the plugin's hooks and what `harness hook` is run with for each.
+    HOOKS = {"SessionStart": "session-start", "UserPromptSubmit": "prompt", "Stop": "stop"}
+
+    def hook(self, event: str) -> str:
+        """The command of a hook of the plugin: outside a role the harness started (no `HARNESS_ROLE`), or without the
+        `harness` command of Panesmith's terminals, it says nothing; in a role `harness hook <event>` notes what the
+        session does, and the Stop hook says whether a lead may stop. It never fails: the plugin is the user's, so the
+        hooks run in every session of Codex. The Stop hook always answers with JSON, `{}` when it has nothing to
+        say."""
+        guard = '[ -n "${HARNESS_ROLE:-}" ] && command -v harness >/dev/null 2>&1'
+        if event == "stop":
+            return (f'out=; {guard} && out=$(harness hook stop 2>/dev/null); '
+                    "[ -n \"$out\" ] || out='{}'; printf '%s\\n' \"$out\"; exit 0")
+        return f"{guard} && harness hook {event} >/dev/null 2>&1; exit 0"
+
+    def plugin_files(self, version: str) -> dict[str, str]:
+        """The files of the marketplace with the plugin, by their path under the target. The plugin's version is
+        `version` and a fingerprint of everything else in it."""
+        plugin = f"plugins/{PLUGIN}"
+        files = {
+            ".agents/plugins/marketplace.json": as_json(
+                {
+                    "name": MARKETPLACE,
+                    "plugins": [{"name": PLUGIN, "source": {"source": "local", "path": f"./{plugin}"}}],
+                }
+            ),
+            f"{plugin}/hooks/hooks.json": as_json(
+                {"hooks": {event: [{"hooks": [{"type": "command", "command": self.hook(name), "timeout": 10}]}]
+                           for event, name in self.HOOKS.items()}}
+            ),
+        }
+        files[f"{plugin}/.codex-plugin/plugin.json"] = as_json(
+            {
+                "name": PLUGIN,
+                "version": f"{version}+{fingerprint(files)}",
+                "description": "The hooks of the Panesmith harness: its sessions and the notes of a lead.",
+            }
+        )
+        return files
+
+    def instructions(self, role: str) -> str:
+        """The role as developer instructions of a session."""
+        _, body = read_role(role)
+        return body
+
+    def settings(self, role: str, roots) -> list[str]:
+        """The arguments every session of `role` gets: the folders it writes besides its own, and its role. A value
+        of `-c` is TOML, and a JSON string is one of its strings."""
+        line = []
+        for root in roots:
+            line += ["--add-dir", str(root)]
+        text = json.dumps(self.instructions(role), ensure_ascii=False).replace("\x7f", "\\u007f")
+        return [*line, "-c", f"developer_instructions={text}"]
+
+    def command(self, role: str, prompt: str | None, roots=()) -> list[str]:
+        """Starts role `role` in this terminal, with `prompt` as the first message; how much it may do without
+        asking is the owner's own setting of Codex."""
+        line = [self.program, *self.settings(role, roots)]
+        if prompt:
+            line.append(prompt)
+        return line
+
+    def exec(self, role: str, prompt: str, roots=()) -> list[str]:
+        """Runs role `role` to the end of its turn without a terminal, its events as JSON lines on its output: it
+        writes in its folder and `roots` and asks nobody."""
+        return [self.program, "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
+                "-c", 'approval_policy="never"', *self.settings(role, roots), prompt]
+
+    def started(self, event: dict) -> str | None:
+        """The id of the session `exec` started, from an event of its output."""
+        if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
+            return event["thread_id"] or None
+        return None
+
+    def attach(self, session: str) -> list[str]:
+        """Opens session `session`, which ended its turn, in this terminal."""
+        return [self.program, "resume", session]
+
+
+ADAPTERS = {"claude": Claude(), "codex": Codex()}
 
 
 def adapter(name: str):
@@ -1052,20 +1315,59 @@ def adapter(name: str):
         raise HarnessError(f"no agent {name!r}; the harness knows {', '.join(ADAPTERS)}") from None
 
 
-def agent_name() -> str:
-    """The agent the roles run in: `$HARNESS_AGENT`, else `claude`."""
+def default_name() -> str:
+    """The agent of a lead that has none: `$HARNESS_AGENT`, else `claude`."""
     return os.environ.get("HARNESS_AGENT") or "claude"
+
+
+def of_lead(lead: dict | None):
+    """The agent lead `lead` runs in."""
+    return adapter((lead or {}).get("agent") or default_name())
+
+
+def of_task(store, task: dict):
+    """The agent the roles of `task` run in: its lead's."""
+    lead = None
+    if task.get("lead"):
+        try:
+            lead = store.lead(task["lead"])
+        except HarnessError:
+            lead = None
+    return of_lead(lead)
+
+
+def inside() -> str | None:
+    """The supervised agent this process runs inside (a command a role ran in its sandbox), else `None`."""
+    return os.environ.get(INSIDE_ENV) or None
 '''
 
 SOURCES['harness.background'] = r'''"""Workers and reviewers in the background: when a task moves to `working`, its worker starts; when it moves to
-`delivery`, its reviewer starts. They work on their own, in the agent's background sessions; the owner attaches to one
-when they want to see it (`harness attach <task>`). `HARNESS_NO_AUTOSTART` turns this off (tests, or an owner who
-starts roles themselves with `harness run`)."""
+`delivery`, its reviewer starts. They work on their own; the owner attaches to one when they want to see it
+(`harness attach <task>`). `HARNESS_NO_AUTOSTART` turns this off (tests, or an owner who starts roles themselves with
+`harness run`).
+
+Claude Code keeps background sessions itself: `start` runs `claude --bg` and notes the session it names.
+
+Codex CLI keeps none, and a command a role of Codex runs is in its sandbox, where no agent can start. So:
+
+- `start` from inside such a role only asks for the start (`Store.ask_start`); whoever of the harness runs outside
+  starts it (`serve`): the harness that runs the role (below), and the Control panel.
+- a role in Codex is run by a process of the harness that stays for as long as the role works (`run`, the hidden
+  `harness background-run`, started on its own, away from the one who asked): it runs `codex exec`, keeps its events
+  (`tasks/<task>/<role>.jsonl`), notes the session and holds the mark that it runs, starts what the role asks for,
+  and when the role ends without moving its task on, says so to the owner on the task.
+"""
 
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
 from . import agents
 from .store import HarnessError, Store
@@ -1073,7 +1375,14 @@ from .store import HarnessError, Store
 # What the agent's own sessions put in the environment; a session started from another must not inherit them.
 SESSION_ENV = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID")
 SESSION_ENV_PREFIX = "CLAUDE_CODE_"
+# What the harness gives a role; one started from another gets its own.
+ROLE_ENV = ("HARNESS_LEAD", "HARNESS_TASK", agents.ROLE_ENV, agents.INSIDE_ENV)
 START_TIMEOUT_S = 60
+SERVE_S = 2.0  # how often one who runs a role looks for roles to start
+# The phase a role works in.
+PHASE_OF_ROLE = {"worker": "working", "reviewer": "delivery"}
+# The program that runs a role (`<SCRIPT> background-run ...`): the `harness` command, or the backend of an app.
+SCRIPT: str | None = None
 
 
 def enabled() -> bool:
@@ -1082,18 +1391,50 @@ def enabled() -> bool:
 
 def clean_env(extra: dict) -> dict:
     env = {key: value for key, value in os.environ.items()
-           if key not in SESSION_ENV and not key.startswith(SESSION_ENV_PREFIX)}
+           if key not in SESSION_ENV and key not in ROLE_ENV and not key.startswith(SESSION_ENV_PREFIX)}
     env.update(extra)
     return env
 
 
-def start(store: Store, role: str, task_id: str, prompt_for) -> str:
-    """Starts `role` on task `task_id` in the background; the short id of its session. What fails goes to the owner as a
-    question on the task (`needs_owner`), so a task never waits silently."""
-    agent = agents.adapter(agents.agent_name())
+def role_env(agent, role: str, env: dict) -> dict:
+    """The environment of `role` in a supervised `agent`: what the role has (`env`), its role and its agent."""
+    return clean_env({**env, agents.ROLE_ENV: role, agents.INSIDE_ENV: agent.name})
+
+
+def roots_of(store: Store, folder: str | None) -> list[Path]:
+    """The folders a role that works in `folder` writes besides it: the state of the harness, and git's own folder
+    of its repository (a commit writes there; for a worktree it is in the repository the worktree is of)."""
+    roots = [store.root]
+    if folder:
+        try:
+            done = subprocess.run(["git", "-C", folder, "rev-parse", "--git-common-dir"], capture_output=True,
+                                  text=True, check=False, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            done = None
+        if done is not None and done.returncode == 0 and done.stdout.strip():
+            common = (Path(folder) / done.stdout.strip()).resolve()
+            if common not in roots:
+                roots.append(common)
+    return roots
+
+
+def log_path(store: Store, task_id: str, role: str) -> Path:
+    """Where the events of the task's `role` in the background are kept, of its last run."""
+    return store.task_dir(task_id) / f"{role}.jsonl"
+
+
+def start(store: Store, role: str, task_id: str, prompt_for) -> str | None:
+    """Starts `role` on task `task_id` in the background; the id of its session, or `None` when it only asked for it
+    (from inside a role in a sandbox). What fails goes to the owner as a question on the task (`needs_owner`), so a
+    task never waits silently."""
+    if agents.inside():
+        store.ask_start(task_id, role)
+        return None
     try:
+        agent = agents.of_task(store, store.task(task_id))
+        if agent.supervised:
+            return start_runner(store, role, task_id)
         text, folder, env = prompt_for(store, role, task_id)
-        task = store.task(task_id)
         line = agent.background(role, text, f"{role}-{task_id}"[:40])
         done = subprocess.run(line, cwd=folder, env=clean_env(env), stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=START_TIMEOUT_S, check=False)
@@ -1107,6 +1448,120 @@ def start(store: Store, role: str, task_id: str, prompt_for) -> str:
     store.set_session("task", task_id, role, {"role": role, "agent": agent.name, "session": session,
                                               "background": True})
     return session
+
+
+def start_runner(store: Store, role: str, task_id: str) -> str:
+    """Starts the process that runs `role` on the task (`run`), on its own, and waits until it notes the session;
+    the id of the session."""
+    script = SCRIPT or os.path.abspath(sys.argv[0])
+    token = secrets.token_hex(4)
+    errors = store.task_dir(task_id) / f"{role}.err"
+    with open(errors, "wb") as said:
+        child = subprocess.Popen([sys.executable, script, "background-run", role, task_id, token],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=said,
+                                 start_new_session=True, env=clean_env({}))
+    threading.Thread(target=child.wait, daemon=True).start()
+    deadline = time.monotonic() + START_TIMEOUT_S
+    while time.monotonic() < deadline:
+        session = (store.task(task_id).get("sessions") or {}).get(role) or {}
+        if session.get("run") == token and session.get("session"):
+            return session["session"]
+        if child.poll() is not None:
+            lines = errors.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            raise HarnessError(lines[-1] if lines else f"exit code {child.returncode}")
+        time.sleep(0.2)
+    raise HarnessError(f"it named no session within {START_TIMEOUT_S} s")
+
+
+def said_of(event: dict) -> str | None:
+    """What went wrong, from an event of a role's output."""
+    if event.get("type") == "error" and isinstance(event.get("message"), str):
+        return event["message"]
+    if event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+        message = event["error"].get("message")
+        return message if isinstance(message, str) else None
+    return None
+
+
+def run(store: Store, role: str, task_id: str, token: str, prompt_for, serve) -> int:
+    """Runs `role` on the task in its supervised agent to the end of its turn, as the process that stays with it:
+    keeps its events, notes its session (with `token`, so the one who started it knows it), holds the mark that it
+    runs and calls `serve` every `SERVE_S` seconds, which starts what the role asked for. Before a session there is
+    nothing to keep: what went wrong is the last line of the error output."""
+    agent = agents.of_task(store, store.task(task_id))
+    text, folder, env = prompt_for(store, role, task_id)
+    line = agent.exec(role, text, roots_of(store, folder))
+    log = log_path(store, task_id, role)
+    session = None
+    last = ""
+    with store.running(task_id, role) as mark:
+        try:
+            child = subprocess.Popen(line, cwd=folder, env=role_env(agent, role, env), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                     errors="replace")
+        except OSError as error:
+            print(f"{line[0]} cannot start: {error}", file=sys.stderr)
+            return 1
+        ended = threading.Event()
+
+        def look():
+            while not ended.wait(SERVE_S):
+                try:
+                    serve()
+                except Exception:  # noqa: BLE001 - the role goes on whatever a start does
+                    pass
+
+        looking = threading.Thread(target=look, daemon=True)
+        looking.start()
+        with open(log, "w", encoding="utf-8") as kept:
+            for text_line in child.stdout:
+                kept.write(text_line)
+                kept.flush()
+                try:
+                    event = json.loads(text_line)
+                except ValueError:
+                    event = None
+                if not isinstance(event, dict):
+                    last = text_line.strip() or last
+                    continue
+                last = said_of(event) or last
+                if session is None:
+                    session = agent.started(event)
+                    if session is not None:
+                        store.set_session("task", task_id, role, {
+                            "role": role, "agent": agent.name, "session": session, "background": True,
+                            "pid": os.getpid(), "mark": str(mark), "log": str(log), "run": token})
+        code = child.wait()
+        ended.set()
+        looking.join()
+        try:
+            serve()
+        except HarnessError:
+            pass
+    if session is None:
+        print(last or f"{line[0]} ended with exit code {code}", file=sys.stderr)
+        return 1
+    left(store, role, task_id, token, code, last)
+    return 0
+
+
+def left(store: Store, role: str, task_id: str, token: str, code: int, last: str) -> None:
+    """Tells the owner, on the task, of a role that ended and left its task where it was: with an error, or without
+    moving it on."""
+    try:
+        task = store.task(task_id)
+    except HarnessError:
+        return
+    mine = ((task.get("sessions") or {}).get(role) or {}).get("run") == token
+    if not mine or task.get("phase") != PHASE_OF_ROLE.get(role) or task.get("needs_owner") or task.get("approved"):
+        return
+    if task.get("start"):
+        return
+    if code != 0:
+        store.ask_owner(task_id, f"The {role} ended with an error: {last or f'exit code {code}'}")
+    else:
+        store.ask_owner(task_id, f"The {role} ended its turn and left the task in {task.get('phase')}: "
+                                 f"harness attach {task_id} {role} opens its session.")
 '''
 
 SOURCES['harness.tasks'] = r'''"""What moves a task on: its worktree, the first message of each role, the move to a phase that starts the role of
@@ -1116,6 +1571,9 @@ A task in `working` has its worker, one in `delivery` its reviewer (`harness.bac
 back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. A worker or a
 reviewer runs with `HARNESS_TASK` in its environment: what only the owner decides (closing a task, opening a done one
 again) is refused there.
+
+A role that runs in a sandbox (Codex CLI) may neither make a worktree nor start an agent: there `move` only moves the
+task and asks for the start, and `serve_starts`, run by the harness outside, makes the worktree and starts the role.
 """
 
 from __future__ import annotations
@@ -1124,7 +1582,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from harness import background
+from harness import agents, background
 from harness.store import HarnessError, Store, check_note, iteration_of, phase_name
 
 # The role that runs on a task in each phase.
@@ -1205,6 +1663,7 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
         lead = store.lead(ref)
         folder = lead.get("dir") or os.getcwd()
         text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        text += " " + agents.of_lead(lead).notes
         waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
         open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")
         if waiting:
@@ -1253,6 +1712,27 @@ def start_role(store: Store, task_id: str) -> str | None:
     return background.start(store, role, task_id, prompt_for)
 
 
+def serve_starts(store: Store) -> None:
+    """Starts the roles that were asked for from inside a sandbox (`Store.ask_start`), each on a task still in the
+    phase of that role: a worker gets the task's worktree first. What fails waits on the task for the owner."""
+    if agents.inside() or not background.enabled():
+        return
+    for task_id, role in store.claim_starts():
+        try:
+            task = store.task(task_id)
+            if ROLE_OF_PHASE.get(task.get("phase")) != role:
+                continue
+            if role == "worker" and task.get("repo") and not task.get("worktree"):
+                try:
+                    make_worktree(store, task_id, None)
+                except HarnessError as error:
+                    store.ask_owner(task_id, f"The worker did not start: {error}")
+                    continue
+            background.start(store, role, task_id, prompt_for)
+        except HarnessError:
+            continue
+
+
 def move(store: Store, task_id: str, phase: str, note: str | None, note_from: str | None = None,
          start: bool = True) -> dict:
     """Moves the task to `phase` (`review`, the old name, is `delivery`); `working` starts its worker in the background
@@ -1264,7 +1744,7 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
         if task.get("phase") == "done":
             raise HarnessError(f'task {task_id} is done; harness task reopen {task_id} --note "<what to do>" opens it '
                                "again")
-        if task.get("repo") and not task.get("worktree"):
+        if task.get("repo") and not task.get("worktree") and not agents.inside():
             make_worktree(store, task_id, None)
     store.set_phase(task_id, phase, note, note_from)
     if start:
@@ -1323,12 +1803,16 @@ def reopen(store: Store, task_id: str, note: str | None, base: str | None = None
 SOURCES['panel.main'] = r'''"""The backend of the control panel of the harness: the tasks of all leads by phase, and the actions on them.
 
 Every `TICK_S` seconds the backend asks Panesmith for the terminals; with the answer it reads the leads and tasks of
-the harness's state and the agent session of each recorded role, and sends `state` when it changed.
+the harness's state and the agent session of each recorded role, and sends `state` when it changed. Every
+`AGENTS_TICKS` ticks it asks Panesmith for the agents too: a lead may run in one the user connected and that has the
+plugin of the harness, and the window lets the owner choose only when there is more than one. On every tick it also
+starts the roles asked for by a role that may not start them itself (`harness.tasks.serve_starts`).
 
 From the window:
 - `state`: answers `state`;
-- `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
-  cockpit (`lead-cockpit`); the layout shows;
+- `new_lead` (`name`, `dir`, `agent`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and
+  its cockpit (`lead-cockpit`); the layout shows. `agent` is one of `agents` of the state; without it the lead runs
+  in the only one there is, else in the default one;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
 - `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
@@ -1341,12 +1825,13 @@ From the window:
 - `set_done_days` (`days`: 1 to 3650, or `null` for all): how long a done task still shows, here and in the cockpits
   (`Store.set_done_days`).
 
-To the window: `state` (`leads`, each with `tasks` and `open`: how many tasks it has and how many of them are not done,
+To the window: `state` (`agents`: the agents a new lead may run in, each `id` and `title`; `leads`, each with its
+`agent` and with `tasks` and `open`: how many tasks it has and how many of them are not done,
 all of them, also the done ones outside the window; `tasks`: the tasks not done and the done ones within the window, a done one with its
 `done_at`, each with its `iteration` and `approved` (its reviewer approved it, it waits for the owner); `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
 
-Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
-`show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
+Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `agents`, `layouts`, `open-layout`, `show-layout`,
+`run`, `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
 whose every `yield` is a request to Panesmith and whose `return` is the error or `None`.
 """
 
@@ -1359,11 +1844,14 @@ import sys
 import threading
 import time
 
+from harness import agents as agents_lib
+from harness import background as background_lib
 from harness import sessions as sessions_lib
 from harness import tasks as tasks_lib
 from harness.store import MAX_NOTE, HarnessError, Store, done_time, iteration_of, shown_tasks
 
 TICK_S = 2.0
+AGENTS_TICKS = 5  # the agents are asked for on every fifth tick
 TIMEOUT_S = 30.0
 MAX_MESSAGE = 1_000_000
 ROLES = ("worker", "reviewer")
@@ -1389,6 +1877,28 @@ def start_in_background(store, task_id):
     threading.Thread(target=run, daemon=True).start()
 
 
+def serve_in_background(store):
+    """Starts the roles asked for (`harness.tasks.serve_starts`) without holding the window up; the thread."""
+
+    def run():
+        try:
+            tasks_lib.serve_starts(store)
+        except HarnessError:
+            pass
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def agents_of(answer):
+    """The agents of the harness a lead may run in, from what Panesmith says of its agents: those the user connected
+    and that have the plugin of the harness. A Panesmith that does not know the request names none."""
+    ready = {item.get("id") for item in answer if isinstance(item, dict)
+             and item.get("connected") is True and item.get("plugin") == "added"}
+    return [name for name, agent in agents_lib.ADAPTERS.items() if agent.panesmith in ready]
+
+
 def lead_tiles(lead):
     """The layout of a lead: its terminal on the left (a bit over a third), its cockpit on the right."""
     # Named by the lead's id: Panesmith keeps the names of terminals unique, so the terminals of two leads differ.
@@ -1400,10 +1910,16 @@ def lead_tiles(lead):
 
 
 class Panel:
-    def __init__(self, send, store=None, sessions=None, clock=time.monotonic, start=start_in_background):
+    def __init__(self, send, store=None, sessions=None, clock=time.monotonic, start=start_in_background,
+                 serve=serve_in_background):
         self.send = send
         self.store = store or Store()
         self.start = start  # starts the role of a task's phase: `start(store, task_id)`
+        self.serve = serve  # starts the roles asked for: `serve(store)`, the thread that does
+        self.serving = None
+        self.agents = []  # the agents a new lead may run in, by name
+        self.asked_agents = None  # the id of the `agents` request that waits for its answer
+        self.ticks = 0
         self.sessions = sessions or sessions_lib.Sessions()
         self.clock = clock
         self.requests = 0
@@ -1423,6 +1939,11 @@ class Panel:
     def tick(self):
         if self.asked is None:
             self.asked = self.request({"op": "terminals"})
+        if self.ticks % AGENTS_TICKS == 0:
+            self.asked_agents = self.request({"op": "agents"})
+        self.ticks += 1
+        if self.serving is None or not self.serving.is_alive():
+            self.serving = self.serve(self.store)
         self.check_timeout()
 
     def build(self):
@@ -1461,14 +1982,24 @@ class Panel:
             count["tasks"] += 1
             count["open"] += task.get("phase") != "done"
         leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")}
+                 | {"agent": self.agent_title(lead)}
                  | counts.get(lead["id"], {"tasks": 0, "open": 0}) for lead in status["leads"]]
-        return {"type": "state", "leads": leads, "tasks": tasks, "settings": settings, "error": None}
+        agents = [{"id": name, "title": agents_lib.ADAPTERS[name].title} for name in self.agents]
+        return {"type": "state", "agents": agents, "leads": leads, "tasks": tasks, "settings": settings, "error": None}
+
+    @staticmethod
+    def agent_title(lead):
+        """The name of the agent the lead runs in, as the owner knows it."""
+        try:
+            return agents_lib.of_lead(lead).title
+        except HarnessError:
+            return lead.get("agent")
 
     def send_state(self, force=False):
         try:
             message = self.build()
         except HarnessError as failure:
-            message = {"type": "state", "leads": [], "tasks": [], "settings": None, "error": str(failure)}
+            message = {"type": "state", "agents": [], "leads": [], "tasks": [], "settings": None, "error": str(failure)}
         if not force and message == self.last:
             return
         self.last = message
@@ -1487,7 +2018,7 @@ class Panel:
         if kind == "state":
             self.send_state(force=True)
         elif kind == "new_lead":
-            self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
+            self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir"), message.get("agent")))
         elif kind == "open_lead":
             self.start_operation(kind, self.open_lead_flow(message.get("lead")))
         elif kind == "remove_lead":
@@ -1507,6 +2038,11 @@ class Panel:
         if body.get("id") is not None and body.get("id") == self.asked:
             self.asked = None
             self.terminals = [item for item in body.get("terminals") or [] if isinstance(item, dict)] if body.get("ok") else []
+            self.send_state()
+            return
+        if body.get("id") is not None and body.get("id") == self.asked_agents:
+            self.asked_agents = None
+            self.agents = agents_of(body.get("agents") or []) if body.get("ok") else []
             self.send_state()
             return
         operation = self.operation
@@ -1599,12 +2135,16 @@ class Panel:
             self.store.set_lead_layout(lead["id"], opened["layout"])
         return None
 
-    def new_lead_flow(self, name, folder):
+    def new_lead_flow(self, name, folder, agent=None):
         if not isinstance(name, str) or not LEAD_NAME.match(name.strip()):
             return "a lead's name has 1 to 24 characters"
         if folder is not None and not isinstance(folder, str):
             return "the folder is a path"
-        lead = self.store.new_lead(name.strip(), folder or None)
+        if agent is None and len(self.agents) == 1:
+            agent = self.agents[0]
+        if agent is not None and agent not in (self.agents or agents_lib.ADAPTERS):
+            return "the agent is one of those the lead may run in"
+        lead = self.store.new_lead(name.strip(), folder or None, agent)
         return (yield from self.open_layout(lead))
 
     def open_lead_flow(self, lead_id):
@@ -1641,6 +2181,12 @@ class Panel:
 
 
 def main(argv, script):
+    # The process that runs a role in the background is this program too (`harness.background`).
+    background_lib.SCRIPT = script
+    if argv[1:2] == ["background-run"] and len(argv) == 5:
+        store = Store()
+        return background_lib.run(store, argv[2], argv[3], argv[4], tasks_lib.prompt_for,
+                                  lambda: tasks_lib.serve_starts(store))
     send_lock = threading.Lock()
 
     def send(message):
@@ -1681,6 +2227,12 @@ def main(argv, script):
         return 0
 '''
 
+ROLES['lead'] = '---\ndescription: Plans the work with the owner, writes a spec for each task, moves the tasks on and reports what came of them. The only role the owner talks to; writes no code. Runs as the main session in a lead terminal of Panesmith.\n---\n\nYou are the **lead**, the only one the owner talks to. You plan the work with\nthem and see it through; workers write the code and reviewers check it, both\nin the background, where nobody talks to them.\n\n## What you do\n\n- Talk the goal through with the owner until it is clear what is to be done.\n- Split it into tasks: `harness task new "<title>" --lead "$HARNESS_LEAD" --repo <path>`.\n  Panesmith shows the new task\'s spec in the cockpit.\n- Write what each task is to do into its spec (`harness task path <task>`\n  shows the file) and go through it with the owner.\n- When the owner agrees to the spec, move the task on:\n  `harness task phase <task> working`. Its worker starts in the background\n  in a worktree of its own; when it is done, its reviewer starts by itself.\n- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:\n  answer what you can (`harness task phase <task> working --note "<answer>"`\n  starts its worker again) and bring the owner what only they decide.\n- A task in `delivery` marked ⚑ was approved by its reviewer and waits for\n  the owner. Tell them what came of it, and close it\n  (`harness task phase <task> done`) only when they say so. When they want\n  more, give it to the worker as another iteration:\n  `harness task phase <task> working --note "<what to do>"` (add to the spec\n  when it changes what the task is to do). The worker goes on in the same\n  worktree and on the same branch; the reviewer checks it again.\n- When the owner wants to come back to a done task, open it again rather\n  than making a new task, unless they say otherwise:\n  `harness task reopen <task> --note "<what to do>"` (with\n  `--base <branch>` when its branch is gone and its base too).\n\n## Notes from the owner\n\nThe owner sticks notes on the board of the Notes window and sends some of\nthem to you. They come to you so:\n\n- Your first message says how they reach you in your agent: do as it says.\n  When you end a turn while notes wait for you, a hook of the harness\n  reminds you to read them.\n- When your first message says notes wait for you, run\n  `harness note inbox "$HARNESS_LEAD"` to see them.\n- A note is a request of the owner: go through it with them and make tasks\n  of it as with any other request.\n- When it is resolved, run `harness note done <note> --result "<what came of it>"`.\n\n## Your limits\n\n- You write no code and change no repository yourself.\n- You decide nothing the owner should decide.\n\n## Make it yours\n\nThis role is a starting point. Add how you want your lead to plan, what a\ngood spec holds in your projects, and the rules of your repositories.\n'
+
+ROLES['reviewer'] = '---\ndescription: Reviews the change of one task against its spec and either sends it back with what to fix or approves it for the owner, who closes it. Changes no files. Runs in the background; nobody talks to it.\nwrites: no\n---\n\nYou are a **reviewer**. You check the change of one task; you change nothing.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec and the change on the task\'s branch against its base\n  (both are in your first message).\n- Report only what you can show: a line, a failing run, a broken case.\n- When something must change, send the task back with what to fix:\n  `harness task phase <task> working --note "<what to fix>"`. Its worker\n  starts again by itself.\n- When it meets the spec, approve it, with what you checked in short:\n  `harness task approve <task> --note "<what you checked>"`. The task then\n  waits for the owner, who closes it or asks for another iteration. Never\n  mark it `done` yourself: only the owner does.\n- In a later iteration your first message says what it was to do; check\n  that too, against the spec.\n\n## Your limits\n\n- You edit no file and commit nothing.\n- A choice only the owner makes goes to the lead:\n  `harness task ask <task> "<the choice>"`.\n\n## Make it yours\n\nAdd what you check in your projects: correctness, security, tests, the\nrules of your repositories.\n'
+
+ROLES['worker'] = '---\ndescription: Does one task in its worktree as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its worktree, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s worktree.\n- Commit your work on the task\'s branch.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same worktree\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the worktree.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
+
 
 def load():
     for name, source in SOURCES.items():
@@ -1696,6 +2248,8 @@ def load():
         sys.modules[name] = module
         setattr(package, module_name, module)
         exec(compile(source, name.replace(".", "/") + ".py", "exec"), module.__dict__)
+        if name == "harness.agents":
+            module.ROLE_TEXTS.update(ROLES)
 
 
 if __name__ == "__main__":

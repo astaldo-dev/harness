@@ -13,7 +13,8 @@
   ],
   "start": "layouts/harness.json",
   "agents": {
-    "claude-code": "agents/claude"
+    "claude-code": "agents/claude",
+    "codex": "agents/codex"
   },
   "requires": {
     "platforms": [

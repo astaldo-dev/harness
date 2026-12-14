@@ -5,6 +5,9 @@ A task in `working` has its worker, one in `delivery` its reviewer (`harness.bac
 back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. A worker or a
 reviewer runs with `HARNESS_TASK` in its environment: what only the owner decides (closing a task, opening a done one
 again) is refused there.
+
+A role that runs in a sandbox (Codex CLI) may neither make a worktree nor start an agent: there `move` only moves the
+task and asks for the start, and `serve_starts`, run by the harness outside, makes the worktree and starts the role.
 """
 
 from __future__ import annotations
@@ -13,7 +16,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from harness import background
+from harness import agents, background
 from harness.store import HarnessError, Store, check_note, iteration_of, phase_name
 
 # The role that runs on a task in each phase.
@@ -94,6 +97,7 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
         lead = store.lead(ref)
         folder = lead.get("dir") or os.getcwd()
         text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        text += " " + agents.of_lead(lead).notes
         waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
         open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")
         if waiting:
@@ -142,6 +146,27 @@ def start_role(store: Store, task_id: str) -> str | None:
     return background.start(store, role, task_id, prompt_for)
 
 
+def serve_starts(store: Store) -> None:
+    """Starts the roles that were asked for from inside a sandbox (`Store.ask_start`), each on a task still in the
+    phase of that role: a worker gets the task's worktree first. What fails waits on the task for the owner."""
+    if agents.inside() or not background.enabled():
+        return
+    for task_id, role in store.claim_starts():
+        try:
+            task = store.task(task_id)
+            if ROLE_OF_PHASE.get(task.get("phase")) != role:
+                continue
+            if role == "worker" and task.get("repo") and not task.get("worktree"):
+                try:
+                    make_worktree(store, task_id, None)
+                except HarnessError as error:
+                    store.ask_owner(task_id, f"The worker did not start: {error}")
+                    continue
+            background.start(store, role, task_id, prompt_for)
+        except HarnessError:
+            continue
+
+
 def move(store: Store, task_id: str, phase: str, note: str | None, note_from: str | None = None,
          start: bool = True) -> dict:
     """Moves the task to `phase` (`review`, the old name, is `delivery`); `working` starts its worker in the background
@@ -153,7 +178,7 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
         if task.get("phase") == "done":
             raise HarnessError(f'task {task_id} is done; harness task reopen {task_id} --note "<what to do>" opens it '
                                "again")
-        if task.get("repo") and not task.get("worktree"):
+        if task.get("repo") and not task.get("worktree") and not agents.inside():
             make_worktree(store, task_id, None)
     store.set_phase(task_id, phase, note, note_from)
     if start:

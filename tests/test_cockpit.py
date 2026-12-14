@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -52,6 +53,7 @@ class CockpitTest(TempCase):
         lead = self.store.new_lead("Billing", str(self.base))
         open_task = self.store.new_task("Retry", lead["id"])
         self.store.set_phase(open_task["id"], "working")
+        time.sleep(0.002)  # the tasks show in the order they were made, to the millisecond
         done = self.store.new_task("Old", lead["id"])
         self.store.set_phase(done["id"], "done")
         self.store.new_task("Of another lead")

@@ -372,7 +372,9 @@ class CliTest(unittest.TestCase):
         store = Store()
         lead = store.new_lead("Billing")["id"]
         text, _, env = cli.prompt_for(store, "lead", lead)
-        self.assertNotIn("note", text)
+        self.assertNotIn("wait for you", text)
+        # How its notes reach it, in its agent.
+        self.assertIn('`harness note wait "$HARNESS_LEAD"`', text)
         for title in ("A", "B"):
             store.send_note(store.new_note(title)["id"], lead)
         text, _, env = cli.prompt_for(store, "lead", lead)
@@ -748,7 +750,7 @@ class ClaudeTest(unittest.TestCase):
         check = subprocess.run([sys.executable, "-I", str(ROOT / "dev" / "agents.py"), "--check"], capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stderr)
         manifest = json.loads((ROOT / "panesmith-harness.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["agents"], {"claude-code": "agents/claude"})
+        self.assertEqual(manifest["agents"], {"claude-code": "agents/claude", "codex": "agents/codex"})
 
 
 class StopCheckTest(unittest.TestCase):

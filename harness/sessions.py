@@ -13,10 +13,17 @@ session give its subagents and workflows:
 A subagent runs while the session works, its meta has no `finished: true` and its transcript changed in the last
 `ACTIVE_S` seconds. A workflow runs while the session lives and the run has no record; its agent runs while the run
 runs and its journal has `started` and no `result` for it. Nothing is counted: no tokens, no durations.
+
+A role in Codex CLI the harness runs itself, as the parent of the agent: its recorded session has the mark the harness
+holds while it runs (`mark`, a file locked for as long as that process lives), and what the hooks of the plugin noted
+of it: its id (`session`) and whether it works (`turn`). In a terminal it is `working` or `idle` by `turn` (`idle`
+without the hooks, which the owner trusts in Codex first); in the background it works until it ends. Codex asks the
+harness nothing and shows it no subagents.
 """
 
 from __future__ import annotations
 
+import fcntl
 import glob
 import json
 import os
@@ -69,6 +76,25 @@ def alive(pid):
     except PermissionError:
         return True
     return True
+
+
+def held(mark):
+    """Whether a process holds the mark at path `mark` (`Store.running`): the session it stands for runs."""
+    if not isinstance(mark, str) or not mark:
+        return False
+    try:
+        handle = open(mark, "r+")
+    except OSError:
+        return False
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
 
 
 def parents():
@@ -145,6 +171,7 @@ class Sessions:
     def __init__(self, clock=time.time):
         self.clock = clock
         self.known = {}  # pid -> the last session seen for it: {"id", "name", "cwd"}
+        self.ran = set()  # the pids of the supervised sessions seen running
 
     def background(self, recorded, live):
         """A background session `{"role", "agent", "session": short id}`: live while the registry has it, else
@@ -169,7 +196,11 @@ class Sessions:
     def session(self, recorded, live):
         """The session of a recorded role: `{"role", "agent", "pid"}` in a terminal, or `{"role", "agent",
         "session"}` in the background; `None` when none was seen for it yet."""
-        if not isinstance(recorded, dict) or recorded.get("agent") != "claude":
+        if not isinstance(recorded, dict):
+            return None
+        if recorded.get("agent") == "codex":
+            return self.supervised(recorded)
+        if recorded.get("agent") != "claude":
             return None
         if recorded.get("background"):
             return self.background(recorded, live)
@@ -186,6 +217,29 @@ class Sessions:
             return None
         return {**seen, "role": recorded.get("role"), "pid": pid, "state": state, "waiting": waiting,
                 "agents": self.agents(seen["id"], state)}
+
+    def supervised(self, recorded):
+        """The session of a role the harness runs itself (Codex CLI): `{"role", "agent", "pid", "mark"}` and what its
+        hooks noted. In the background it shows from its start, `working` until it ends; in a terminal while it runs,
+        and `ended` after for one seen running."""
+        pid = recorded.get("pid")
+        session = recorded.get("session") if isinstance(recorded.get("session"), str) and recorded.get("session") else None
+        running = held(recorded.get("mark"))
+        seen = {"id": session or f"codex-{pid}", "name": None, "cwd": None, "role": recorded.get("role"),
+                "waiting": None, "agents": []}
+        if recorded.get("background"):
+            if session is None:
+                return None
+            return {**seen, "pid": None, "short": session[:8], "background": True,
+                    "state": "working" if running else "ended"}
+        if running:
+            self.ran.add(pid)
+            state = "working" if recorded.get("turn") == "working" else "idle"
+        elif pid in self.ran:
+            state = "ended"
+        else:
+            return None
+        return {**seen, "pid": pid, "state": state}
 
     def agents(self, session, state):
         path = transcript(session)
@@ -241,3 +295,4 @@ class Sessions:
     def forget(self, pids):
         """Forgets the processes not in `pids`, so the memory does not grow."""
         self.known = {pid: seen for pid, seen in self.known.items() if pid in pids}
+        self.ran &= set(pids)
