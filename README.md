@@ -102,7 +102,9 @@ supports two:
   the state of the harness, and ask nobody. The sandbox keeps git's folder
   read-only, so a worker does not commit: the harness commits its work to
   the task's branch when the task is handed over. A lead in Codex gets its
-  notes when it ends a turn or starts, not while it sits idle.
+  notes when it ends a turn or starts, not while it sits idle. The cockpit
+  shows the subagents a session spawned (those of a lead once you trusted
+  the hooks).
 
 `agents` in `panesmith-harness.json` names the plugin of each agent, and
 Panesmith adds it to the agents the user connected when it installs or

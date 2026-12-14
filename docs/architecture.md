@@ -221,6 +221,18 @@ harness reads the role itself and stays the parent of the session:
   The Stop hook also holds a lead while notes wait for it (see Notes).
   Codex runs the hooks of a plugin once the owner trusted them (`/hooks`);
   without them a lead shows as idle while it runs.
+- The subagents of a session come from what Codex keeps of it
+  (`harness/sessions.py`): each thread is a rollout,
+  `$CODEX_HOME/sessions/<year>/<month>/<day>/rollout-<time>-<thread>.jsonl`
+  (`~/.codex` without `CODEX_HOME`), whose first line names its session,
+  the thread that spawned it and the task it was spawned as, and whose
+  `task_started`, `task_complete` and `turn_aborted` events say whether it
+  works. The cockpit shows the threads of the session's id, each under the
+  one that spawned it, running while the session runs and their last such
+  event is `task_started`. A lead in a terminal has its id from the
+  `SessionStart` hook, so its subagents show once the owner trusted the
+  hooks; a role in the background names its session itself. The hooks run
+  only for the session's own thread, not for its subagents.
 
 The plugin's version is `VERSION` and a fingerprint of all else it holds
 (`0.1.0+<12 hex digits>`): a changed role, or a hook that calls another

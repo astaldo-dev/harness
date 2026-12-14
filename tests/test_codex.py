@@ -203,6 +203,77 @@ class SessionsTest(TempCase):
         self.assertFalse(sessions_lib.held(None))
         self.assertFalse(sessions_lib.held(str(self.base / "none.lock")))
 
+    def rollout(self, day, thread, session, parent=None, name=None, role=None, events=()):
+        """A rollout as Codex CLI 0.177.4 writes it: its thread in the first line, then the events of its turns."""
+        meta = {"account_scoped": True, "session_id": session, "id": thread, "cwd": "/work", "source": "exec",
+                "thread_source": "user", "base_instructions": {"text": "x" * 9000}}
+        if parent:
+            meta.update({"parent_thread_id": parent, "thread_source": "subagent", "agent_nickname": "Pauli",
+                         "agent_path": name, "source": {"subagent": {"thread_spawn": {
+                             "parent_thread_id": parent, "depth": 1, "agent_path": name, "agent_role": role}}}})
+        path = self.base / "codex" / "sessions" / day / f"rollout-{day.replace('/', '-')}T10-00-00-{thread}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+        self.turn(path, *events)
+        return path
+
+    @staticmethod
+    def turn(path, *events):
+        with open(path, "a", encoding="utf-8") as handle:
+            for event in events:
+                handle.write(json.dumps({"type": "response_item", "payload": {"type": "message", "text": "task_started"}}) + "\n")
+                handle.write(json.dumps({"type": "event_msg", "payload": {"type": event}}) + "\n")
+
+    def test_the_subagents_of_a_session_are_the_threads_codex_keeps_of_it(self):
+        lead, other = "01a274e3-b757-7020-9a66-627a820a391f", "01a274e0-0000-7020-9a66-627a820a391f"
+        a, b, inner, late = (f"01a274e3-{part}-7020-9a66-627a820a391f" for part in ("c986", "d187", "e1e9", "f000"))
+        self.rollout("2026/12/13", "01a27000-0000-7020-9a66-627a820a391f", lead, lead, "/root/before")
+        root = self.rollout("2026/12/14", lead, lead, events=["task_started"])
+        self.rollout("2026/12/14", a, lead, lead, "/root/count_a", "explorer", events=["task_started"])
+        second = self.rollout("2026/12/14", b, lead, lead, "/root/count_b", events=["task_started", "task_complete", "task_started"])
+        self.rollout("2026/12/14", inner, lead, b, "/root/count_b/inner", events=["task_started", "turn_aborted"])
+        self.rollout("2026/12/14", other, other, events=["task_started"])
+        self.rollout("2026/12/14", "01a274e0-1111-7020-9a66-627a820a391f", other, other, "/root/theirs", events=["task_started"])
+        self.rollout("2026/12/15", late, lead, "01a27000-gone", "/root/late", events=["task_started"])
+        store = Store(self.base / "state")
+        sessions = sessions_lib.Sessions()
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.base / "codex")}), store.running("lead-1", "lead") as mark:
+            recorded = {"role": "lead", "agent": "codex", "pid": 4242, "mark": str(mark), "session": lead}
+            shown = sessions.session(recorded, {})["agents"]
+            self.assertEqual([(agent["id"], agent["label"], agent["type"], agent["parent"], agent["state"]) for agent in shown],
+                             [(a, "count_a", "explorer", lead, "running"), (b, "count_b", None, lead, "running"),
+                              (inner, "inner", None, b, "ended"), (late, "late", None, lead, "running")],
+                             "its own threads since its day, each under the thread that spawned it")
+            self.assertEqual({agent["kind"] for agent in shown}, {"subagent"})
+            theirs = sessions.session({**recorded, "pid": 4243, "session": other}, {})["agents"]
+            self.assertEqual([(agent["label"], agent["parent"]) for agent in theirs], [("theirs", other)])
+            # What a rollout gains is read as it comes; a line being written waits for its end.
+            self.turn(second, "task_complete")
+            with open(second, "a", encoding="utf-8") as handle:
+                handle.write('{"type":"event_msg","payload":{"type":"task_started"')
+            sessions.forget({4242, 4243})
+            states = {agent["label"]: agent["state"] for agent in sessions.session(recorded, {})["agents"]}
+            self.assertEqual(states, {"count_a": "running", "count_b": "ended", "inner": "ended", "late": "running"})
+            with open(second, "a", encoding="utf-8") as handle:
+                handle.write("}}\n")
+            self.assertEqual(sessions.session(recorded, {})["agents"][1]["state"], "running")
+            in_background = sessions.session({**recorded, "background": True}, {})
+            self.assertEqual(len(in_background["agents"]), 4, "a role in the background shows its subagents too")
+        ended = sessions.session(recorded, {})
+        self.assertEqual({agent["state"] for agent in ended["agents"]}, {"ended"}, "none runs once its session ended")
+        sessions.forget(set())
+        sessions.forget(set())
+        self.assertEqual((sessions.threads.roots, sessions.threads.heads, sessions.threads.turns), ({}, {}, {}))
+        # The transcript its hook named is its rollout, wherever Codex keeps it.
+        moved = self.base / "elsewhere" / "sessions" / "2026" / "12" / "14"
+        moved.parent.mkdir(parents=True)
+        (self.base / "codex" / "sessions" / "2026" / "12" / "14").rename(moved)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.base / "codex")}):
+            recorded["background"] = True
+            self.assertEqual(sessions.session(recorded, {})["agents"], [])
+            named = sessions.session({**recorded, "transcript": str(moved / root.name)}, {})
+        self.assertEqual([agent["label"] for agent in named["agents"]], ["count_a", "count_b", "inner"])
+
 
 class RunTest(TempCase):
     """A role in Codex with the harness as its parent: in a terminal, and in the background."""

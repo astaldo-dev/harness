@@ -727,8 +727,14 @@ runs and its journal has `started` and no `result` for it. Nothing is counted: n
 A role in Codex CLI the harness runs itself, as the parent of the agent: its recorded session has the mark the harness
 holds while it runs (`mark`, a file locked for as long as that process lives), and what the hooks of the plugin noted
 of it: its id (`session`) and whether it works (`turn`). In a terminal it is `working` or `idle` by `turn` (`idle`
-without the hooks, which the owner trusts in Codex first); in the background it works until it ends. Codex asks the
-harness nothing and shows it no subagents.
+without the hooks, which the owner trusts in Codex first); in the background it works until it ends.
+
+Codex CLI keeps each thread of a session as a rollout, `<codex>/sessions/<year>/<month>/<day>/rollout-<time>-<thread>
+.jsonl`: the session's own thread and one per subagent it or its subagents spawned. The first line of a rollout,
+`session_meta`, names its thread (`id`), its session (`session_id`, the thread the session started as), the thread
+that spawned it (`parent_thread_id`) and what it was spawned as (`agent_path`, e.g. `/root/checks/inner`, and
+`agent_role`); its `event_msg` lines `task_started`, `task_complete` and `turn_aborted` say whether it works. A
+subagent runs while its session runs and its last such line is `task_started` (Codex CLI 0.177.4).
 """
 
 from __future__ import annotations
@@ -737,16 +743,24 @@ import fcntl
 import glob
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 
 ACTIVE_S = 120  # a subagent whose transcript did not change for longer has ended
+HEAD_BYTES = 4096  # where the first line of a rollout names its session, before the long texts it carries
+SESSION_OF = re.compile(rb'"session_id"\s*:\s*"([^"]*)"')
+TURNS = {"task_started": True, "task_complete": False, "turn_aborted": False}  # the event of a turn -> it works
 STATES = {"busy": "working", "working": "working", "idle": "idle", "shell": "idle"}
 
 
 def claude_dir():
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+
+
+def codex_dir():
+    return Path(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
 
 
 def read_json(path):
@@ -874,6 +888,128 @@ def mtime(path):
         return None
 
 
+class Threads:
+    """The subagents of the sessions of Codex CLI, from the rollouts it keeps. It reads the first line of a rollout
+    once and of its turns only what was added since it last looked."""
+
+    def __init__(self):
+        self.roots = {}  # session -> its own rollout
+        self.heads = {}  # rollout -> what its first line says of its thread
+        self.turns = {}  # rollout -> (how far it was read, whether its thread works)
+        self.listed = set()  # the rollouts looked at since `forget`
+
+    def root(self, session, recorded):
+        """The rollout of the session's own thread: the transcript its hook named, else the one named after it."""
+        if session not in self.roots:
+            found = [recorded] if isinstance(recorded, str) and os.path.isfile(recorded) else sorted(glob.glob(
+                str(codex_dir() / "sessions" / "*" / "*" / "*" / f"rollout-*-{glob.escape(session)}.jsonl")))
+            if not found:
+                return None
+            self.roots[session] = Path(found[0])
+        return self.roots[session]
+
+    @staticmethod
+    def since(root):
+        """The rollouts of the day of `root` and of the days after it: a session spawns subagents after it started."""
+        days = root.parent.parent.parent.parent
+        first = root.parent.relative_to(days).parts
+        found = []
+        for day in sorted(days.glob("*/*/*")):
+            if day.relative_to(days).parts >= first:
+                found += sorted(day.glob("rollout-*.jsonl"))
+        return found
+
+    def head(self, path, session):
+        """What the rollout at `path` says of its thread when it is one of `session`, else `None`."""
+        head = self.heads.get(path)
+        if head is None or (head.get("session") == session and "id" not in head):  # not read, or only whose it is
+            try:
+                with open(path, "rb") as handle:
+                    start = handle.read(HEAD_BYTES)
+                    named = SESSION_OF.search(start)
+                    if named and named.group(1).decode("utf-8", "replace") != session:
+                        head = {"session": named.group(1).decode("utf-8", "replace")}
+                    else:
+                        line = start[:start.index(b"\n") + 1] if b"\n" in start else start + handle.readline()
+                        if not line.endswith(b"\n"):
+                            return None  # its first line is being written
+                        head = self.read_head(line)
+            except OSError:
+                return None
+            self.heads[path] = head
+        return head if head.get("session") == session and head.get("id") else None
+
+    @staticmethod
+    def read_head(line):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return {}
+        meta = item.get("payload") if isinstance(item, dict) and item.get("type") == "session_meta" else None
+        if not isinstance(meta, dict):
+            return {}
+        source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+        spawn = source.get("subagent") if isinstance(source.get("subagent"), dict) else {}
+        spawn = spawn.get("thread_spawn") if isinstance(spawn.get("thread_spawn"), dict) else {}
+
+        def text(key):
+            return next((value for value in (meta.get(key), spawn.get(key)) if isinstance(value, str) and value), None)
+
+        name = text("agent_path")
+        return {"session": text("session_id"), "id": text("id"), "parent": text("parent_thread_id"),
+                "name": name.rstrip("/").rsplit("/", 1)[-1] if name else None,
+                "nickname": text("agent_nickname"), "role": text("agent_role")}
+
+    def works(self, path):
+        """Whether the thread of the rollout at `path` is in a turn: by the last event of its turns."""
+        offset, works = self.turns.get(path, (0, False))
+        try:
+            with open(path, "rb") as handle:
+                if os.fstat(handle.fileno()).st_size < offset:
+                    offset, works = 0, False
+                handle.seek(offset)
+                for line in handle:
+                    if not line.endswith(b"\n"):
+                        break  # a line being written
+                    offset += len(line)
+                    if b"event_msg" not in line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    event = item.get("payload") if isinstance(item, dict) and item.get("type") == "event_msg" else None
+                    if isinstance(event, dict) and event.get("type") in TURNS:
+                        works = TURNS[event["type"]]
+        except OSError:
+            return False
+        self.turns[path] = (offset, works)
+        return works
+
+    def agents(self, session, recorded, live):
+        """The subagents of `session`, oldest first; one runs while the session does (`live`) and it is in a turn."""
+        root = self.root(session, recorded)
+        if root is None:
+            return []
+        rollouts = self.since(root)
+        self.listed.update(rollouts)
+        found = [(head, path) for path in rollouts for head in [self.head(path, session)]
+                 if head and head["id"] != session]
+        known = {head["id"] for head, _ in found}
+        return [{"id": head["id"], "kind": "subagent", "type": head["role"],
+                 "label": head["name"] or head["nickname"] or head["id"],
+                 "parent": head["parent"] if head["parent"] in known else session,
+                 "state": "running" if live and self.works(path) else "ended"}
+                for head, path in found]
+
+    def forget(self, sessions):
+        """Forgets the sessions not in `sessions` and the rollouts not looked at since it was last called."""
+        self.roots = {session: root for session, root in self.roots.items() if session in sessions}
+        self.heads = {path: head for path, head in self.heads.items() if path in self.listed}
+        self.turns = {path: turn for path, turn in self.turns.items() if path in self.listed}
+        self.listed = set()
+
+
 class Sessions:
     """The sessions the harness recorded, with their state and agents. It remembers the last session of each
     recorded process, so a session that ended still shows, `ended`."""
@@ -882,6 +1018,8 @@ class Sessions:
         self.clock = clock
         self.known = {}  # pid -> the last session seen for it: {"id", "name", "cwd"}
         self.ran = set()  # the pids of the supervised sessions seen running
+        self.threads = Threads()
+        self.shown = set()  # the sessions of Codex CLI shown since `forget`
 
     def background(self, recorded, live):
         """A background session `{"role", "agent", "session": short id}`: live while the registry has it, else
@@ -931,12 +1069,15 @@ class Sessions:
     def supervised(self, recorded):
         """The session of a role the harness runs itself (Codex CLI): `{"role", "agent", "pid", "mark"}` and what its
         hooks noted. In the background it shows from its start, `working` until it ends; in a terminal while it runs,
-        and `ended` after for one seen running."""
+        and `ended` after for one seen running. Its subagents are the threads Codex keeps of its session (`Threads`)."""
         pid = recorded.get("pid")
         session = recorded.get("session") if isinstance(recorded.get("session"), str) and recorded.get("session") else None
         running = held(recorded.get("mark"))
         seen = {"id": session or f"codex-{pid}", "name": None, "cwd": None, "role": recorded.get("role"),
                 "waiting": None, "agents": []}
+        if session is not None:
+            self.shown.add(session)
+            seen["agents"] = self.threads.agents(session, recorded.get("transcript"), running)
         if recorded.get("background"):
             if session is None:
                 return None
@@ -1006,6 +1147,8 @@ class Sessions:
         """Forgets the processes not in `pids`, so the memory does not grow."""
         self.known = {pid: seen for pid, seen in self.known.items() if pid in pids}
         self.ran &= set(pids)
+        self.threads.forget(self.shown)
+        self.shown = set()
 '''
 
 SOURCES['cockpit.files'] = r'''"""Files of the cockpit: the lead's folder, the worktrees of its open tasks and the folders the user added.
