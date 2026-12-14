@@ -179,12 +179,15 @@ starting becomes a question on the task for the lead.
 background sessions, and runs what its session runs in a sandbox. So the
 harness reads the role itself and stays the parent of the session:
 
-- A role starts as `codex --add-dir <state> -c developer_instructions=<the
-  role> "<first message>"`: the role is the developer instructions of the
-  session, and the state of the harness a folder it may write. `harness run`
+- A role starts as `codex --sandbox workspace-write --add-dir <state> -c
+  developer_instructions=<the role> "<first message>"`: the role is the
+  developer instructions of the session, and the state of the harness a
+  folder it may write (Codex refuses more folders to a session that only
+  reads, which is what a folder it does not trust yet gets). `harness run`
   stays as its parent (`cli.supervise`) and holds a mark while it runs
-  (`running/<lead>.lead.lock`). How much the lead may do without asking is
-  the owner's own setting of Codex.
+  (`running/<lead>.lead.lock`). What the lead asks before is the owner's
+  own setting of Codex, and Codex asks once whether it trusts the folder
+  (a worktree counts with its repository).
 - A worker or reviewer runs as `codex exec --json --sandbox workspace-write
   -c approval_policy="never" --add-dir <state> ...`, to the end of its turn,
   by a process of the harness that

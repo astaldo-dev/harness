@@ -1287,9 +1287,11 @@ class Codex(Agent):
         return [*line, "-c", f"developer_instructions={text}"]
 
     def command(self, role: str, prompt: str | None, roots=()) -> list[str]:
-        """Starts role `role` in this terminal, with `prompt` as the first message; how much it may do without
-        asking is the owner's own setting of Codex."""
-        line = [self.program, *self.settings(role, roots)]
+        """Starts role `role` in this terminal, with `prompt` as the first message. It writes in its folder and
+        `roots` (Codex refuses more folders to a session that only reads, which is what it gives a folder it does
+        not trust yet, and the commands of the harness write its state); what it asks before, is the owner's own
+        setting of Codex."""
+        line = [self.program, "--sandbox", "workspace-write", *self.settings(role, roots)]
         if prompt:
             line.append(prompt)
         return line

@@ -70,9 +70,9 @@ class AdapterTest(unittest.TestCase):
     def test_a_role_starts_with_its_text_as_developer_instructions_and_the_folders_it_writes(self):
         codex = agents.Codex()
         line = codex.command("lead", "You lead Billing.", ["/state"])
-        self.assertEqual(line[:4], ["codex", "--add-dir", "/state", "-c"])
+        self.assertEqual(line[:6], ["codex", "--sandbox", "workspace-write", "--add-dir", "/state", "-c"])
         self.assertEqual(line[-1], "You lead Billing.")
-        name, _, value = line[4].partition("=")
+        name, _, value = line[6].partition("=")
         self.assertEqual(name, "developer_instructions")
         _, body = agents.read_role("lead")
         self.assertEqual(json.loads(value), body)
@@ -81,7 +81,7 @@ class AdapterTest(unittest.TestCase):
         except ImportError:  # Python before 3.11
             tomllib = None
         if tomllib is not None:
-            self.assertEqual(tomllib.loads(line[4])["developer_instructions"], body)
+            self.assertEqual(tomllib.loads(line[6])["developer_instructions"], body)
         self.assertEqual(codex.command("lead", None)[-2], "-c")
 
     def test_a_role_in_the_background_writes_only_its_folders_and_asks_nobody(self):
@@ -333,13 +333,13 @@ class RunTest(TempCase):
             code = cli.main(["run", "lead", self.lead])
         self.assertEqual(code, 3, "the exit code of the agent")
         [(line, env, session)] = seen
-        self.assertEqual(line[:3], ["codex", "--add-dir", str(self.state)])
+        self.assertEqual(line[:5], ["codex", "--sandbox", "workspace-write", "--add-dir", str(self.state)])
         self.assertIn("You lead Billing", line[-1])
         self.assertEqual((env["HARNESS_LEAD"], env["HARNESS_ROLE"], env["HARNESS_INSIDE"]), (self.lead, "lead", "codex"))
         self.assertEqual((session["agent"], session["pid"]), ("codex", os.getpid()))
         self.assertTrue(sessions_lib.held(session["mark"]) is False, "the mark goes with the session")
         self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(self.base))
-        self.assertEqual(self.ran(), [f"lead  {self.lead} codex --add-dir"])
+        self.assertEqual(self.ran(), [f"lead  {self.lead} codex --sandbox"])
 
 
 class PanelAgentsTest(TempCase):
