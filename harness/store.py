@@ -14,6 +14,12 @@ Everything lives under one folder, `state_dir()`:
   -> `delivered` -> `resolved`.
 - `waits/<lead>.lock`: locked (shared) while `harness note wait` waits for the
   notes of the lead, so the lead's Stop hook knows whether it runs.
+- `running/<lead or task>.<role>.lock`: locked (shared) by the harness while it runs a role of an agent it stays the parent of
+  (Codex CLI), so the windows know whether that session still runs.
+
+A lead has its `agent` (`claude`, `codex`; without one the default, `harness.agents.default_name`); its tasks run in
+the same agent. A task has `start`, the role to start on it, while one who may not start it (a role of an agent that
+runs in a sandbox) asked for it: whoever of the harness runs outside starts it (`harness.background.serve`).
 
 A task goes `spec` -> `working` -> `delivery` -> `done`. In `delivery` its reviewer checks the change: it sends the
 task back to `working` with what to fix, or approves it (`approved`), and then the task waits for the owner, who
@@ -239,13 +245,17 @@ class Store:
                 continue
         return sorted(found, key=lambda lead: lead.get("created", 0))
 
-    def new_lead(self, name: str, folder: str | None = None) -> dict:
+    def new_lead(self, name: str, folder: str | None = None, agent: str | None = None) -> dict:
+        """A new lead; `agent` is the agent it and its tasks run in (`None`: the default one)."""
         name = check_title(name)
+        if agent is not None and not ID.match(agent):
+            raise HarnessError(f"no agent {agent!r}")
         with self.locked():
             lead = {
                 "id": f"lead-{secrets.token_hex(3)}",
                 "name": name,
                 "dir": str(Path(folder).expanduser().resolve()) if folder else None,
+                "agent": agent,
                 "created": now(),
                 "layout": None,
                 "session": None,
@@ -367,6 +377,7 @@ class Store:
             if current == "done" and phase != "done":
                 raise HarnessError(f"task {task} is done; harness task reopen {task} --note \"<what to do>\" opens it "
                                    "again")
+            record.pop("start", None)  # a role asked for in the phase before is not started any more
             if phase != current and phase not in NEXT.get(current, set()):
                 allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
                 raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
@@ -460,6 +471,60 @@ class Store:
                 write_json(self.lead_path(ref), record)
         else:
             self.update_task(ref, lambda record: record.setdefault("sessions", {}).__setitem__(role, session))
+
+    def update_session(self, kind: str, ref: str, role: str, change: dict) -> None:
+        """Adds `change` to the session of `role` on lead or task `ref`, when it has one."""
+        if kind == "lead":
+            with self.locked():
+                record = self.lead(ref)
+                if isinstance(record.get("session"), dict):
+                    record["session"].update(change)
+                    write_json(self.lead_path(ref), record)
+        else:
+            def merge(record: dict) -> None:
+                session = (record.get("sessions") or {}).get(role)
+                if isinstance(session, dict):
+                    session.update(change)
+
+            self.update_task(ref, merge)
+
+    def running_path(self, ref: str, role: str) -> Path:
+        if not ID.match(ref) or role not in ROLES:
+            raise HarnessError(f"no session of {role!r} on {ref!r}")
+        return self.root / "running" / f"{ref}.{role}.lock"
+
+    @contextlib.contextmanager
+    def running(self, ref: str, role: str):
+        """Holds, while the block runs, the mark that the session of `role` on lead or task `ref` runs (a shared lock
+        on `running/<ref>.<role>.lock`, which ends with the process however it ends); the path of the mark."""
+        path = self.running_path(ref, role)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            yield path
+
+    # -- starting a role for one who may not ----------------------------------------------------------------------------
+
+    def ask_start(self, task: str, role: str) -> dict:
+        """Asks for `role` to be started on task `task` by whoever of the harness runs outside a sandbox."""
+        return self.update_task(task, lambda record: record.__setitem__("start", role))
+
+    def claim_starts(self) -> list[tuple[str, str]]:
+        """The roles asked to be started, each `(task, role)`, taken: no one else gets them."""
+        claimed = []
+        with self.locked():
+            for path in sorted((self.root / "tasks").glob("*/task.json")):
+                try:
+                    record = read_task(path)
+                except HarnessError:
+                    continue
+                role = record.pop("start", None)
+                if role is None:
+                    continue
+                write_json(path, record)
+                if role in ROLES and isinstance(record.get("id"), str):
+                    claimed.append((record["id"], role))
+        return claimed
 
     # -- settings ----------------------------------------------------------------------------------------------------
 

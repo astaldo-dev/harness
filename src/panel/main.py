@@ -1,12 +1,16 @@
 """The backend of the control panel of the harness: the tasks of all leads by phase, and the actions on them.
 
 Every `TICK_S` seconds the backend asks Panesmith for the terminals; with the answer it reads the leads and tasks of
-the harness's state and the agent session of each recorded role, and sends `state` when it changed.
+the harness's state and the agent session of each recorded role, and sends `state` when it changed. Every
+`AGENTS_TICKS` ticks it asks Panesmith for the agents too: a lead may run in one the user connected and that has the
+plugin of the harness, and the window lets the owner choose only when there is more than one. On every tick it also
+starts the roles asked for by a role that may not start them itself (`harness.tasks.serve_starts`).
 
 From the window:
 - `state`: answers `state`;
-- `new_lead` (`name`, `dir`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and its
-  cockpit (`lead-cockpit`); the layout shows;
+- `new_lead` (`name`, `dir`, `agent`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and
+  its cockpit (`lead-cockpit`); the layout shows. `agent` is one of `agents` of the state; without it the lead runs
+  in the only one there is, else in the default one;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
 - `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
@@ -19,12 +23,13 @@ From the window:
 - `set_done_days` (`days`: 1 to 3650, or `null` for all): how long a done task still shows, here and in the cockpits
   (`Store.set_done_days`).
 
-To the window: `state` (`leads`, each with `tasks` and `open`: how many tasks it has and how many of them are not done,
+To the window: `state` (`agents`: the agents a new lead may run in, each `id` and `title`; `leads`, each with its
+`agent` and with `tasks` and `open`: how many tasks it has and how many of them are not done,
 all of them, also the done ones outside the window; `tasks`: the tasks not done and the done ones within the window, a done one with its
 `done_at`, each with its `iteration` and `approved` (its reviewer approved it, it waits for the owner); `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
 
-Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `layouts`, `open-layout`, `show-layout`, `run`,
-`show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
+Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `agents`, `layouts`, `open-layout`, `show-layout`,
+`run`, `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
 whose every `yield` is a request to Panesmith and whose `return` is the error or `None`.
 """
 
@@ -37,11 +42,14 @@ import sys
 import threading
 import time
 
+from harness import agents as agents_lib
+from harness import background as background_lib
 from harness import sessions as sessions_lib
 from harness import tasks as tasks_lib
 from harness.store import MAX_NOTE, HarnessError, Store, done_time, iteration_of, shown_tasks
 
 TICK_S = 2.0
+AGENTS_TICKS = 5  # the agents are asked for on every fifth tick
 TIMEOUT_S = 30.0
 MAX_MESSAGE = 1_000_000
 ROLES = ("worker", "reviewer")
@@ -67,6 +75,28 @@ def start_in_background(store, task_id):
     threading.Thread(target=run, daemon=True).start()
 
 
+def serve_in_background(store):
+    """Starts the roles asked for (`harness.tasks.serve_starts`) without holding the window up; the thread."""
+
+    def run():
+        try:
+            tasks_lib.serve_starts(store)
+        except HarnessError:
+            pass
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def agents_of(answer):
+    """The agents of the harness a lead may run in, from what Panesmith says of its agents: those the user connected
+    and that have the plugin of the harness. A Panesmith that does not know the request names none."""
+    ready = {item.get("id") for item in answer if isinstance(item, dict)
+             and item.get("connected") is True and item.get("plugin") == "added"}
+    return [name for name, agent in agents_lib.ADAPTERS.items() if agent.panesmith in ready]
+
+
 def lead_tiles(lead):
     """The layout of a lead: its terminal on the left (a bit over a third), its cockpit on the right."""
     # Named by the lead's id: Panesmith keeps the names of terminals unique, so the terminals of two leads differ.
@@ -78,10 +108,16 @@ def lead_tiles(lead):
 
 
 class Panel:
-    def __init__(self, send, store=None, sessions=None, clock=time.monotonic, start=start_in_background):
+    def __init__(self, send, store=None, sessions=None, clock=time.monotonic, start=start_in_background,
+                 serve=serve_in_background):
         self.send = send
         self.store = store or Store()
         self.start = start  # starts the role of a task's phase: `start(store, task_id)`
+        self.serve = serve  # starts the roles asked for: `serve(store)`, the thread that does
+        self.serving = None
+        self.agents = []  # the agents a new lead may run in, by name
+        self.asked_agents = None  # the id of the `agents` request that waits for its answer
+        self.ticks = 0
         self.sessions = sessions or sessions_lib.Sessions()
         self.clock = clock
         self.requests = 0
@@ -101,6 +137,11 @@ class Panel:
     def tick(self):
         if self.asked is None:
             self.asked = self.request({"op": "terminals"})
+        if self.ticks % AGENTS_TICKS == 0:
+            self.asked_agents = self.request({"op": "agents"})
+        self.ticks += 1
+        if self.serving is None or not self.serving.is_alive():
+            self.serving = self.serve(self.store)
         self.check_timeout()
 
     def build(self):
@@ -139,14 +180,24 @@ class Panel:
             count["tasks"] += 1
             count["open"] += task.get("phase") != "done"
         leads = [{key: lead.get(key) for key in ("id", "name", "dir", "layout")}
+                 | {"agent": self.agent_title(lead)}
                  | counts.get(lead["id"], {"tasks": 0, "open": 0}) for lead in status["leads"]]
-        return {"type": "state", "leads": leads, "tasks": tasks, "settings": settings, "error": None}
+        agents = [{"id": name, "title": agents_lib.ADAPTERS[name].title} for name in self.agents]
+        return {"type": "state", "agents": agents, "leads": leads, "tasks": tasks, "settings": settings, "error": None}
+
+    @staticmethod
+    def agent_title(lead):
+        """The name of the agent the lead runs in, as the owner knows it."""
+        try:
+            return agents_lib.of_lead(lead).title
+        except HarnessError:
+            return lead.get("agent")
 
     def send_state(self, force=False):
         try:
             message = self.build()
         except HarnessError as failure:
-            message = {"type": "state", "leads": [], "tasks": [], "settings": None, "error": str(failure)}
+            message = {"type": "state", "agents": [], "leads": [], "tasks": [], "settings": None, "error": str(failure)}
         if not force and message == self.last:
             return
         self.last = message
@@ -165,7 +216,7 @@ class Panel:
         if kind == "state":
             self.send_state(force=True)
         elif kind == "new_lead":
-            self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir")))
+            self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir"), message.get("agent")))
         elif kind == "open_lead":
             self.start_operation(kind, self.open_lead_flow(message.get("lead")))
         elif kind == "remove_lead":
@@ -185,6 +236,11 @@ class Panel:
         if body.get("id") is not None and body.get("id") == self.asked:
             self.asked = None
             self.terminals = [item for item in body.get("terminals") or [] if isinstance(item, dict)] if body.get("ok") else []
+            self.send_state()
+            return
+        if body.get("id") is not None and body.get("id") == self.asked_agents:
+            self.asked_agents = None
+            self.agents = agents_of(body.get("agents") or []) if body.get("ok") else []
             self.send_state()
             return
         operation = self.operation
@@ -277,12 +333,16 @@ class Panel:
             self.store.set_lead_layout(lead["id"], opened["layout"])
         return None
 
-    def new_lead_flow(self, name, folder):
+    def new_lead_flow(self, name, folder, agent=None):
         if not isinstance(name, str) or not LEAD_NAME.match(name.strip()):
             return "a lead's name has 1 to 24 characters"
         if folder is not None and not isinstance(folder, str):
             return "the folder is a path"
-        lead = self.store.new_lead(name.strip(), folder or None)
+        if agent is None and len(self.agents) == 1:
+            agent = self.agents[0]
+        if agent is not None and agent not in (self.agents or agents_lib.ADAPTERS):
+            return "the agent is one of those the lead may run in"
+        lead = self.store.new_lead(name.strip(), folder or None, agent)
         return (yield from self.open_layout(lead))
 
     def open_lead_flow(self, lead_id):
@@ -319,6 +379,12 @@ class Panel:
 
 
 def main(argv, script):
+    # The process that runs a role in the background is this program too (`harness.background`).
+    background_lib.SCRIPT = script
+    if argv[1:2] == ["background-run"] and len(argv) == 5:
+        store = Store()
+        return background_lib.run(store, argv[2], argv[3], argv[4], tasks_lib.prompt_for,
+                                  lambda: tasks_lib.serve_starts(store))
     send_lock = threading.Lock()
 
     def send(message):

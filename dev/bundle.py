@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Writes the backend of each app (apps/<app>/backend.py) from its modules: Panesmith installs one file as an app's
-backend, so the modules go into it as texts, each loaded as a module of its own. `python3 dev/bundle.py --check` fails
-when a file is old."""
+backend, so the modules go into it as texts, each loaded as a module of its own. A backend that starts roles
+(`harness.agents`) gets the roles too (roles/*.md), as texts: it runs as a copy, with no `roles/` beside it.
+`python3 dev/bundle.py --check` fails when a file is old."""
 
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ import sys
 import types
 
 SOURCES = {{}}
+ROLES = {{}}
 '''
 
 TAIL = '''
@@ -42,6 +44,8 @@ def load():
         sys.modules[name] = module
         setattr(package, module_name, module)
         exec(compile(source, name.replace(".", "/") + ".py", "exec"), module.__dict__)
+        if name == "harness.agents":
+            module.ROLE_TEXTS.update(ROLES)
 
 
 if __name__ == "__main__":
@@ -66,6 +70,9 @@ def bundle(app):
         if "'''" in source or source.endswith("\\\\"):
             raise SystemExit(f"{name} cannot go into a raw string: it has ''' or ends with a backslash")
         parts.append(f"\nSOURCES[{name!r}] = r'''{source}'''\n")
+    if "harness.agents" in modules:
+        for role in sorted((ROOT / "roles").glob("*.md")):
+            parts.append(f"\nROLES[{role.stem!r}] = {role.read_text(encoding='utf-8')!r}\n")
     parts.append(TAIL.format(main=modules[-1]))
     return "".join(parts)
 

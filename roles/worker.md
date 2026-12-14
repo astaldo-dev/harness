@@ -9,7 +9,8 @@ You run in the background: nobody watches you or answers you in a chat.
 
 - Read the spec (the path is in your first message) and work only in the
   task's worktree.
-- Commit your work on the task's branch.
+- Commit your work on the task's branch, unless your first message says
+  the harness does it for you.
 - When the spec is met and the tests pass, hand the task over:
   `harness task phase <task> delivery`. Its reviewer starts by itself.
 - A task can come back to you as another iteration, in the same worktree

@@ -86,18 +86,35 @@ harness note done <note> --result "Two tasks"
 
 The roles are plain Markdown, the same for every agent; an adapter in
 `harness/agents.py` turns them into what its agent reads and starts a role.
-Today the harness supports **Claude Code**: the roles are the agents of a
-plugin (`harness@panesmith-harness`, in `agents/claude/`), with a hook that
-keeps a lead waiting for its notes. `agents` in `panesmith-harness.json`
-names the plugin of each agent, and Panesmith adds it to the agents the user
-connected when it installs or updates the harness, with the agent's own
-command.
+A lead runs in one agent, and its tasks in the same one. The harness
+supports two:
+
+- **Claude Code**: the roles are the agents of a plugin
+  (`harness@panesmith-harness`, in `agents/claude/`), with a hook that keeps
+  a lead waiting for its notes. Workers and reviewers are its background
+  sessions.
+- **Codex CLI**: a session gets its role when the harness starts it, and the
+  harness stays with it for as long as it works. The plugin
+  (`agents/codex/`) brings hooks that tell the harness what the session does
+  and tell a lead of the notes that wait for it; Codex runs the hooks of a
+  plugin only once you trusted them (`/hooks` in Codex). Workers and
+  reviewers run in Codex's sandbox: they write in the task's worktree and
+  the state of the harness, and ask nobody. The sandbox keeps git's folder
+  read-only, so a worker does not commit: the harness commits its work to
+  the task's branch when the task is handed over. A lead in Codex gets its
+  notes when it ends a turn or starts, not while it sits idle.
+
+`agents` in `panesmith-harness.json` names the plugin of each agent, and
+Panesmith adds it to the agents the user connected when it installs or
+updates the harness, with the agent's own command. When more than one of
+them has it, **New lead** in the control panel asks which one the lead runs
+in (`harness lead new --agent claude|codex`); with one, the lead runs in it.
 
 `agents/` is written from `roles/` and `VERSION` by `python3 dev/agents.py`;
-after you change a role, run it, and Install again in Panesmith. Restart the
-leads that run: Claude Code reads a role when a session starts. The plugin's
-version carries a fingerprint of the roles, so each install takes them as
-they are now, even when `VERSION` is the same.
+after you change a role, run it and `python3 dev/bundle.py`, and Install
+again in Panesmith. Restart the leads that run: an agent reads a role when a
+session starts. The plugin's version carries a fingerprint of what it holds,
+so each install takes it as it is now, even when `VERSION` is the same.
 
 ## Needs
 
@@ -114,10 +131,10 @@ they are now, even when `VERSION` is the same.
   where only a shell waits, else in a new one) or shows it while it runs: its agents graph (the lead's lane, then a box per open task with the sessions
   of its roles inside it, then a box per task done within the window; blue works, green is approved or done, red is blocked), Files (with each task's folder and its spec from the start) and Git. Their `backend.py` is written by `python3 dev/bundle.py` from `harness/` and `src/`.
 - `apps/notes`: Notes, the owner's notes for the leads; sending one to a lead that does not run starts it.
-- `agents/`: the plugin of the roles for each agent, written by `python3 dev/agents.py`.
+- `agents/`: the plugin of the harness for each agent, written by `python3 dev/agents.py`.
 - `bin/harness`: the command line.
 - `harness/`: its code: the state (`store.py`), the agents (`agents.py`),
-  the commands (`cli.py`).
+  the roles in the background (`background.py`), the commands (`cli.py`).
 - `roles/`: the lead, the worker and the reviewer.
 - `docs/architecture.md`: how it fits together.
 - `tests/`: `python3 -m unittest discover -s tests` and `node --test tests/*.test.mjs`.

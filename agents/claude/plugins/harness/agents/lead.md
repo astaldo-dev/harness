@@ -37,12 +37,9 @@ in the background, where nobody talks to them.
 The owner sticks notes on the board of the Notes window and sends some of
 them to you. They come to you so:
 
-- Right at the start, and again each time a note came, run
-  `harness note wait "$HARNESS_LEAD"` in the background (Bash with
-  `run_in_background`). It ends when a note comes for you and prints it;
-  that wakes you up. When you end a turn while it does not run, or while
-  notes wait for you, a hook of the harness reminds you to start it (or to
-  read them first).
+- Your first message says how they reach you in your agent: do as it says.
+  When you end a turn while notes wait for you, a hook of the harness
+  reminds you to read them.
 - When your first message says notes wait for you, run
   `harness note inbox "$HARNESS_LEAD"` to see them.
 - A note is a request of the owner: go through it with them and make tasks

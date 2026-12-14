@@ -130,6 +130,8 @@ header .spacer { flex: 1; }
 .count { color: var(--muted); font-family: var(--mono); font-size: 12px; }
 #new-lead { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 16px 10px; }
 #new-lead[hidden] { display: none; }
+#new-lead select[hidden] { display: none; }
+.lead .agent { color: var(--muted); font-size: 12px; }
 #new-lead .folder { color: var(--muted); font-family: var(--mono); font-size: 12px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #leads { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 12px; }
 .lead { display: inline-flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
@@ -198,6 +200,7 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
   </header>
   <form id="new-lead" hidden>
     <input id="lead-name" maxlength="24" placeholder="Name of the lead" aria-label="Name of the lead" required>
+    <select id="lead-agent" aria-label="Agent of the lead" title="The agent the lead and its tasks run in" hidden></select>
     <button type="button" id="lead-folder">Folder…</button>
     <span class="folder" id="lead-folder-path">no folder</span>
     <button type="submit" class="primary">Create</button>
@@ -304,6 +307,15 @@ function removalOf(state, leadId) {
   if (!lead) return null
   const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0)
   return { id: lead.id, name: lead.name, tasks: count(lead.tasks), open: count(lead.open) }
+}
+
+// The agents a new lead may run in: the owner chooses only among more than one (each connected to Panesmith and
+// with the plugin of the harness); with one or none the lead runs in the one there is.
+function agentChoice(state) {
+  const agents = (state && Array.isArray(state.agents) ? state.agents : [])
+    .filter((a) => a && typeof a.id === 'string' && a.id)
+    .map((a) => ({ id: a.id, title: typeof a.title === 'string' && a.title ? a.title : a.id }))
+  return { choose: agents.length > 1, agents }
 }
 
 function removalText(removal) {
@@ -445,9 +457,22 @@ function render() {
   const board = boardOf(current)
   $('count').textContent = `${board.open} open · ${board.done} done`
   const leads = Array.isArray(current.leads) ? current.leads : []
+  const choice = agentChoice(current)
+  const select = $('lead-agent')
+  const chosen = select.value
+  select.hidden = !choice.choose
+  if (choice.agents.map((a) => a.id).join(' ') !== [...select.options].map((o) => o.value).join(' ')) {
+    select.replaceChildren(...choice.agents.map((a) => {
+      const option = el('option', null, a.title)
+      option.value = a.id
+      return option
+    }))
+    if (choice.agents.some((a) => a.id === chosen)) select.value = chosen
+  }
   $('leads').replaceChildren(...leads.map((lead) => {
     const chip = el('span', 'lead')
     chip.append(el('span', null, lead.name))
+    if (choice.choose && typeof lead.agent === 'string' && lead.agent) chip.append(el('span', 'agent', lead.agent))
     const open = el('button', null, 'Open')
     open.type = 'button'
     open.title = lead.dir ? `${lead.name} in ${lead.dir}` : lead.name
@@ -573,7 +598,8 @@ $('new-lead').addEventListener('submit', (event) => {
   event.preventDefault()
   const name = $('lead-name').value.trim()
   if (!name) return
-  send({ type: 'new_lead', name, dir: folder })
+  const agent = $('lead-agent').hidden ? null : $('lead-agent').value || null
+  send({ type: 'new_lead', name, dir: folder, agent })
   $('new-lead').hidden = true
   $('lead-name').value = ''
 })

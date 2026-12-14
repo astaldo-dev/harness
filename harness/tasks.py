@@ -5,6 +5,10 @@ A task in `working` has its worker, one in `delivery` its reviewer (`harness.bac
 back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. A worker or a
 reviewer runs with `HARNESS_TASK` in its environment: what only the owner decides (closing a task, opening a done one
 again) is refused there.
+
+A role that runs in a sandbox (Codex CLI) may neither make a worktree nor start an agent nor commit: there `move`
+only moves the task and asks for the start, and `serve_starts`, run by the harness outside, makes the worktree,
+commits the work of the worker (`commit_work`) and starts the role.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from harness import background
+from harness import agents, background
 from harness.store import HarnessError, Store, check_note, iteration_of, phase_name
 
 # The role that runs on a task in each phase.
@@ -94,6 +98,7 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
         lead = store.lead(ref)
         folder = lead.get("dir") or os.getcwd()
         text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        text += " " + agents.of_lead(lead).notes
         waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
         open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")
         if waiting:
@@ -118,6 +123,9 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
             + f". When it is done, run `harness task phase {ref} delivery`."
             + iteration_text(task)
         )
+        if not agents.of_task(store, task).commits:
+            text += (" Do not commit: your sandbox keeps git's folder read-only. The harness commits what is in "
+                     "your folder to the branch when you hand the task over.")
         if note and note != request:
             text += f" The lead's answer: {note}"
     else:
@@ -135,11 +143,59 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
 
 def start_role(store: Store, task_id: str) -> str | None:
     """Starts the role of the task's phase in the background (`harness.background`): its session, or `None` when
-    nothing starts (no role in that phase, or `HARNESS_NO_AUTOSTART`)."""
+    nothing starts (no role in that phase, or `HARNESS_NO_AUTOSTART`) or it was only asked for (from inside a
+    sandbox). Before a reviewer, the work of a worker that does not commit is committed (`commit_work`)."""
     role = ROLE_OF_PHASE.get(store.task(task_id).get("phase"))
     if role is None or not background.enabled():
         return None
+    if role == "reviewer" and not agents.inside():
+        # What the worker left uncommitted, where the worker of its agent does not commit.
+        try:
+            commit_work(store, task_id)
+        except HarnessError as error:
+            store.ask_owner(task_id, f"The work of the worker could not be committed: {error}")
+            raise
     return background.start(store, role, task_id, prompt_for)
+
+
+def commit_work(store: Store, task_id: str) -> bool:
+    """Commits what the worker left in the task's folder, on the branch it is on, for an agent whose worker does not
+    commit (`commits`): everything there, as git's own rules of the repository take it, with the task's title as
+    the message. Whether something was committed. A commit git refuses is the owner's to see."""
+    task = store.task(task_id)
+    folder = task.get("worktree") or task.get("repo")
+    if not folder or not Path(folder).is_dir() or agents.of_task(store, task).commits:
+        return False
+    if run_git(folder, "rev-parse", "--is-inside-work-tree").returncode != 0:
+        return False
+    if not git(folder, "status", "--porcelain"):
+        return False
+    git(folder, "add", "-A")
+    number = iteration_of(task)
+    message = task["title"] + (f" (iteration {number})" if number > 1 else "")
+    git(folder, "commit", "-q", "-m", message, "-m", f"Task {task_id} of the Panesmith harness, by its worker.")
+    return True
+
+
+def serve_starts(store: Store) -> None:
+    """Starts the roles that were asked for from inside a sandbox (`Store.ask_start`), each on a task still in the
+    phase of that role: a worker gets the task's worktree first. What fails waits on the task for the owner."""
+    if agents.inside() or not background.enabled():
+        return
+    for task_id, role in store.claim_starts():
+        try:
+            task = store.task(task_id)
+            if ROLE_OF_PHASE.get(task.get("phase")) != role:
+                continue
+            if role == "worker" and task.get("repo") and not task.get("worktree"):
+                try:
+                    make_worktree(store, task_id, None)
+                except HarnessError as error:
+                    store.ask_owner(task_id, f"The worker did not start: {error}")
+                    continue
+            start_role(store, task_id)
+        except HarnessError:
+            continue
 
 
 def move(store: Store, task_id: str, phase: str, note: str | None, note_from: str | None = None,
@@ -153,7 +209,7 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
         if task.get("phase") == "done":
             raise HarnessError(f'task {task_id} is done; harness task reopen {task_id} --note "<what to do>" opens it '
                                "again")
-        if task.get("repo") and not task.get("worktree"):
+        if task.get("repo") and not task.get("worktree") and not agents.inside():
             make_worktree(store, task_id, None)
     store.set_phase(task_id, phase, note, note_from)
     if start:

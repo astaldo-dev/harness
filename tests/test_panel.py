@@ -14,8 +14,10 @@ class PanelTest(TempCase):
         self.store = Store(self.base / "state")
         self.sent = []
         self.started = []
+        self.served = []
         self.panel = panel_main.Panel(self.sent.append, store=self.store, clock=lambda: 0.0,
-                                      start=lambda store, task: self.started.append(task))
+                                      start=lambda store, task: self.started.append(task),
+                                      serve=lambda store: self.served.append(store) or None)
         patcher = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.base / "claude")})
         patcher.start()
         self.addCleanup(patcher.stop)
