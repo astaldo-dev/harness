@@ -170,6 +170,23 @@ agent, so a lead gets its notes so:
   its terminal (named by the lead's id) while only a shell waits there, else
   in a new terminal of that name in the lead's folder. Its first message
   says how many notes wait (`harness note inbox "$HARNESS_LEAD"`).
+
+**A lead started again goes on in its session.** `harness run lead <lead>`
+(the cockpit's **Resume lead**, Notes, the control panel) does not begin a
+new conversation while the lead's agent still keeps the one it had
+(`agents.session_to_resume`): the session recorded for the lead, in the
+agent the lead runs in, whose transcript (Claude Code) or rollout (Codex
+CLI) is there. Claude Code gets the id of a lead's session from the
+harness (`claude --session-id <uuid>`), which records it, and goes on with
+`claude --agent harness:lead --resume <uuid>`; Codex CLI names its session
+itself, its hook tells the harness, and it goes on with `codex resume
+<session>` with the sandbox and the role a new one gets. The role is given
+again, so a resumed lead has it as it is now. Its first message then says
+that it was resumed, that what it ran in the background ended, and how its
+notes reach it. Without such a session (a lead never started, one started
+before the harness recorded its session, a transcript removed) a new
+session starts; `harness run lead <lead> --new` asks for one. The state of
+the cockpit says which it will be (`resumable`).
 - When it cannot start (another program runs in its terminal, Panesmith
   refuses), the note stays `waiting` and Notes shows why; the lead gets it
   when it starts next.
@@ -282,8 +299,8 @@ folder now (Codex CLI 0.177.4 keeps one copy,
 installed in `~/.claude/plugins/cache` and replaces it only for a new
 version, hence the fingerprint and the update (Claude Code 2.1.339 reads a
 plugin of a local marketplace from its folder instead). A session reads its
-role when it starts: after an update of the harness restart the leads that
-run.
+role when it starts: after an update of the harness end the leads that run
+and start them again; they go on in their sessions with the new role.
 
 The backend of the control panel starts roles too, and runs as a copy
 without `roles/` beside it: `dev/bundle.py` puts the roles into it as

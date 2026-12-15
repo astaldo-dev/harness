@@ -108,6 +108,17 @@ class CockpitTest(TempCase):
         self.assertEqual(sorted(t["id"] for t in cockpit.current["tasks"]), sorted([old["id"], fresh["id"]]))
         self.assertEqual(files.posted[-1], ("sessions", [str(self.base)], {}))
 
+    def test_says_whether_the_lead_started_again_goes_on_in_its_session(self):
+        lead = self.store.new_lead("Billing", str(self.base))
+        cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), lead["id"], store=self.store)
+        self.assertIs(cockpit.build([])["resumable"], False)
+        self.store.set_session("lead", lead["id"], "lead", {"role": "lead", "agent": "claude", "pid": 1, "session": "S9"})
+        self.assertIs(cockpit.build([])["resumable"], False, "Claude Code keeps no transcript of it")
+        (self.claude / "projects" / "p").mkdir(parents=True)
+        (self.claude / "projects" / "p" / "S9.jsonl").write_text("{}\n")
+        state = cockpit.build([])
+        self.assertEqual((state["resumable"], state["session"]), (True, None))
+
     def test_a_window_without_a_lead_or_with_an_unknown_one_says_so(self):
         cockpit = cockpit_main.Cockpit(lambda message: None, Sink(), None, store=self.store)
         self.assertEqual(cockpit.build([])["error"], "This window shows no lead.")
