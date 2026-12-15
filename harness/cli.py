@@ -7,8 +7,13 @@
                                   (its tasks stay without a lead, or their folders in the state go too;
                                   worktrees and branches stay)
     harness task new <title> [--lead <lead>] [--repo <folder>] [--base <branch>]
+                                  (the folder the task works in: a git repository, where it gets a worktree and
+                                  a branch of its own, or any other folder, which it works in as it is)
     harness task list [--json] | show <task> | path <task>
     harness task worktree <task> [--base <branch>]
+                                  (the folder the task works in, made when it is a worktree)
+    harness task diff <task>      (what the task changed: on its branch, or in a folder that is no repository
+                                  since the task started)
     harness task phase <task> <spec|working|delivery|done> [--note <text>]
                                   (working starts its worker, delivery its reviewer, in the background;
                                   review is the old name of delivery; done only by the owner or the lead)
@@ -62,7 +67,8 @@ from pathlib import Path
 
 from . import agents, background, sessions
 from .store import MAX_DONE_DAYS, NOTE_COLORS, PHASES, HarnessError, Store
-from .tasks import git, make_worktree, move, note_from, prompt_for, refuse_in_task, reopen, serve_starts  # noqa: F401
+from .tasks import (change_of, git, make_worktree, move, note_from, prompt_for, refuse_busy,  # noqa: F401
+                    refuse_in_task, reopen, serve_starts)
 
 HERE = Path(__file__).resolve().parent.parent
 WAIT_S = 2.0  # how often `harness note wait` looks for a note
@@ -359,10 +365,12 @@ def supervise(store: Store, agent, role: str, ref: str, line: list[str], env: di
 
 def run_role(store: Store, role: str, ref: str) -> int:
     """Starts `role` on `ref` in this terminal. A worker on a task in `spec` gets the task's worktree (when the task
-    has a repository) and moves it to `working`. In Claude Code the process becomes the agent's, so its pid is the
+    has a repository; a folder that is none is worked in as it is, one task at a time) and moves it to `working`. In Claude Code the process becomes the agent's, so its pid is the
     session's; a role of Codex CLI the harness stays the parent of (`supervise`). The exit code."""
     if role == "worker":
         task = store.task(ref)
+        if task.get("phase") == "spec":
+            refuse_busy(store, task)
         if task.get("repo") and not task.get("worktree"):
             make_worktree(store, ref, None)
         if task.get("phase") == "spec":
@@ -418,6 +426,7 @@ def parser() -> argparse.ArgumentParser:
     worktree = task.add_parser("worktree")
     worktree.add_argument("task")
     worktree.add_argument("--base")
+    task.add_parser("diff").add_argument("task")
     phase = task.add_parser("phase")
     phase.add_argument("task")
     phase.add_argument("phase", choices=[*PHASES, "review"])
@@ -524,7 +533,10 @@ def main(argv: list[str] | None = None) -> int:
                 store.task(args.task)
                 print(store.task_dir(args.task) / "spec.md")
             elif args.action == "worktree":
-                print(make_worktree(store, args.task, args.base)["worktree"])
+                made = make_worktree(store, args.task, args.base)
+                print(made.get("worktree") or made["repo"])
+            elif args.action == "diff":
+                sys.stdout.write(change_of(store, args.task))
             elif args.action == "phase":
                 if args.phase == "done":
                     refuse_in_task("mark a task done", f"the owner closes it; a reviewer approves it with harness task "

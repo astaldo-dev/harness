@@ -8,8 +8,10 @@ All state is in one folder: `$HARNESS_STATE`, else
 - `leads/<lead>.json`: `id`, `name`, `dir` (the folder the lead works in),
   `agent` (the agent it and its tasks run in, `null` for the default one),
   `created` and `session`, the agent session of the lead.
-- `tasks/<task>/task.json`: `id`, `title`, `lead`, `phase`, `repo`, `base`,
-  `branch`, `worktree`, `note`, `needs_owner`, `created`, `updated`,
+- `tasks/<task>/task.json`: `id`, `title`, `lead`, `phase`, `repo` (the
+  folder it works in, a git repository or not), `base`, `branch`,
+  `worktree`, `snapshot` (the snapshot of a folder that is no repository),
+  `note`, `needs_owner`, `created`, `updated`,
   `done_at` (when it went to `done`; a task done before the harness
   recorded it counts its `updated`), `iteration` (the worker's turn, from
   1), `request` and `note_from` (what the iteration is to do and who asked
@@ -28,6 +30,9 @@ All state is in one folder: `$HARNESS_STATE`, else
   `updated`, and once sent `lead`, `extra`, `sent` and, when resolved,
   `result`.
 - `worktrees/<task>`: the worktree of a task, on branch `harness/<task>`.
+- `snapshots/<task>`: a git folder (bare, mode 700) with the folder of a
+  task that is no git repository as it was when the task started, while
+  the task is open.
 - `waits/<lead>.lock`: locked (shared) by `harness note wait` while it waits
   for the lead's notes; the lock ends with its process, however it ends.
 - `running/<lead or task>.<role>.lock`: locked (shared) by the harness
@@ -92,6 +97,26 @@ removed meanwhile is made again on the branch; a removed branch is made
 anew from `--base`, else from the task's `base` while it is there, else
 the command asks for `--base`. A new base is saved on the task. `phase
 working` on a done task is refused with the advice to reopen it.
+
+**A folder that is no git repository.** `repo` of a task is any folder.
+When it is not in the work tree of a git repository, the task gets neither
+a worktree nor a branch: its worker changes the files where they are and
+commits nothing. Before the worker first starts (and again at `reopen`)
+the harness keeps the folder as it is in `snapshots/<task>`, a bare git
+folder in the state made anew each time, with every file git's rules of
+the folder (`.gitignore`) take; the folder itself gets nothing. `harness
+task diff <task>` tells what changed since, new and removed files too,
+and the reviewer's first message names that command (for a task on a
+branch it prints `git diff <base>...<branch>`). The snapshot's own
+configuration is written anew before each use and neither hooks nor a
+file system monitor run, so what a role in a sandbox left there does not
+run outside it. The move to `done` removes the snapshot; `snapshot` stays
+on the task, which so keeps working in place even when its folder becomes
+a repository. Since such tasks share the files themselves, only one is
+open (`working` or `delivery`) in a folder, or in one around or inside
+it: `phase working` from `spec`, `reopen` and `run worker` are refused
+while another one is, with its name. A repository inside such a folder is
+in the snapshot only as the commit it is on.
 
 ## Done tasks
 
