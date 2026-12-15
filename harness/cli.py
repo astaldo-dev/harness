@@ -33,7 +33,9 @@
                                    sees that it waits)
     harness note done <note> [--result <text>]
     harness attach <task> [worker|reviewer]   (a background session in this terminal)
-    harness run lead <lead> | run worker <task> | run reviewer <task>
+    harness run lead <lead> [--new] | run worker <task> | run reviewer <task>
+                                  (a lead goes on in the session it had while its agent keeps it;
+                                  --new starts a new session instead)
     harness version
 
 A task in `delivery` ends with the owner: the reviewer approves it, then the
@@ -327,13 +329,15 @@ class Waker:
         return True
 
 
-def supervise(store: Store, agent, role: str, ref: str, line: list[str], env: dict) -> int:
+def supervise(store: Store, agent, role: str, ref: str, line: list[str], env: dict, known: dict | None = None) -> int:
     """Runs `line`, a role of an agent that runs in a sandbox, in this terminal and stays with it: holds the mark
     that the session runs, starts what the role asks for and may not start itself (`serve_starts`), and tells a lead
-    that sits idle of the notes that wait for it (`Waker`). The exit code of the agent."""
+    that sits idle of the notes that wait for it (`Waker`). `known` is what is known of its session from the start
+    (the session a lead goes on in). The exit code of the agent."""
     kind = "lead" if role == "lead" else "task"
     with store.running(ref, role) as mark:
-        store.set_session(kind, ref, role, {"role": role, "agent": agent.name, "pid": os.getpid(), "mark": str(mark)})
+        store.set_session(kind, ref, role, {"role": role, "agent": agent.name, "pid": os.getpid(), "mark": str(mark),
+                                            **(known or {})})
         # Ctrl+C is the agent's: the terminal sends it to both.
         signal.signal(signal.SIGINT, lambda *_: None)
         try:
@@ -363,10 +367,12 @@ def supervise(store: Store, agent, role: str, ref: str, line: list[str], env: di
     return code if code >= 0 else 128 - code
 
 
-def run_role(store: Store, role: str, ref: str) -> int:
+def run_role(store: Store, role: str, ref: str, new: bool = False) -> int:
     """Starts `role` on `ref` in this terminal. A worker on a task in `spec` gets the task's worktree (when the task
     has a repository; a folder that is none is worked in as it is, one task at a time) and moves it to `working`. In Claude Code the process becomes the agent's, so its pid is the
-    session's; a role of Codex CLI the harness stays the parent of (`supervise`). The exit code."""
+    session's; a role of Codex CLI the harness stays the parent of (`supervise`). A lead goes on in the session it
+    had while its agent keeps it (`agents.session_to_resume`), with the role as it is now, unless `new`; else it
+    starts a new one. The exit code."""
     if role == "worker":
         task = store.task(ref)
         if task.get("phase") == "spec":
@@ -376,12 +382,23 @@ def run_role(store: Store, role: str, ref: str) -> int:
         if task.get("phase") == "spec":
             store.set_phase(ref, "working")
     agent = agents.of_lead(store.lead(ref)) if role == "lead" else agents.of_task(store, store.task(ref))
-    text, folder, env = prompt_for(store, role, ref)
+    recorded = store.lead(ref).get("session") if role == "lead" else None
+    resumed = agents.session_to_resume(store.lead(ref)) if role == "lead" and not new else None
+    text, folder, env = prompt_for(store, role, ref, resumed=bool(resumed))
     os.chdir(folder)
-    line = agent.command(role, text, background.roots_of(store))
+    roots = background.roots_of(store)
+    if resumed:
+        named = resumed
+        line = agent.resume(role, resumed, text, roots)
+    else:
+        named = agent.new_session() if role == "lead" else None
+        line = agent.command(role, text, roots, session=named)
+    known = {"session": named} if named else {}
+    if resumed and isinstance(recorded, dict) and isinstance(recorded.get("transcript"), str):
+        known["transcript"] = recorded["transcript"]
     if agent.supervised:
-        return supervise(store, agent, role, ref, line, env)
-    session = {"role": role, "agent": agent.name, "pid": os.getpid()}
+        return supervise(store, agent, role, ref, line, env, known)
+    session = {"role": role, "agent": agent.name, "pid": os.getpid(), **known}
     if role == "lead":
         store.set_session("lead", ref, role, session)
     else:
@@ -474,6 +491,7 @@ def parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="start a role in this terminal")
     run.add_argument("role", choices=["lead", "worker", "reviewer"])
     run.add_argument("ref", help="the lead, or the task")
+    run.add_argument("--new", action="store_true", help="a lead starts a new session instead of going on in its last")
 
     sub.add_parser("hook").add_argument("event", choices=sorted(agents.Codex.HOOKS.values()))
     runner = sub.add_parser("background-run")
@@ -582,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(line_of_note(store.resolve_note(args.note, args.result)))
         elif args.command == "run":
-            return run_role(store, args.role, args.ref)
+            return run_role(store, args.role, args.ref, args.new)
         elif args.command == "attach":
             attach(store, args.task, args.role)
         elif args.command == "hook":

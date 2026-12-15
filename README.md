@@ -122,8 +122,8 @@ in (`harness lead new --agent claude|codex`); with one, the lead runs in it.
 
 `agents/` is written from `roles/` and `VERSION` by `python3 dev/agents.py`;
 after you change a role, run it and `python3 dev/bundle.py`, and Install
-again in Panesmith. Restart the leads that run: an agent reads a role when a
-session starts. The plugin's version carries a fingerprint of what it holds,
+again in Panesmith. End the leads that run and start them again: an agent
+reads a role when it starts, and a lead goes on in the session it had. The plugin's version carries a fingerprint of what it holds,
 so each install takes it as it is now, even when `VERSION` is the same.
 
 ## Needs

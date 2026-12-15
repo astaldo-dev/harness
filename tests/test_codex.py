@@ -435,6 +435,47 @@ class RunTest(RoleCase):
         self.assertEqual(self.ran(), [f"lead  {self.lead} codex --sandbox"])
 
 
+    def test_a_lead_started_again_goes_on_in_its_session_of_codex(self):
+        home = self.base / "codex-home"
+        rollout = home / "sessions" / "2026" / "01" / "02" / "rollout-2026-01-02T03-04-05-0199a213-lead.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text("{}\n")
+        self.store.set_session("lead", self.lead, "lead", {"role": "lead", "agent": "codex", "pid": 1,
+                                                           "session": "0199a213-lead", "transcript": str(rollout)})
+        self.addCleanup(os.chdir, os.getcwd())
+        seen = []
+        real = subprocess.Popen
+
+        def popen(line, **kwargs):
+            if line[0] == "codex":
+                seen.append((line, dict(self.store.lead(self.lead)["session"])))
+            return real(line, **kwargs)
+
+        def run(*more):
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}), mock.patch("subprocess.Popen", side_effect=popen), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                cli.main(["run", "lead", self.lead, *more])
+            return seen[-1]
+
+        line, session = run()
+        self.assertEqual(line[:6], ["codex", "resume", "--sandbox", "workspace-write", "--add-dir", str(self.state)])
+        self.assertEqual(line[-2], "0199a213-lead")
+        self.assertIn("your session was resumed", line[-1])
+        self.assertIn("harness note inbox", line[-1])
+        # The harness knows the session from the start: a lead that sits idle is told of its notes at once.
+        self.assertEqual((session["session"], session["transcript"], session["pid"]), ("0199a213-lead", str(rollout), os.getpid()))
+        # Asked for a new one, and when Codex keeps the session no more.
+        line, session = run("--new")
+        self.assertEqual(line[:3], ["codex", "--sandbox", "workspace-write"])
+        self.assertIn("You lead Billing", line[-1])
+        self.assertNotIn("session", session)
+        self.store.update_session("lead", self.lead, "lead", {"session": "0199a213-lead"})
+        self.assertEqual(run()[0][1], "resume", "found by its name without the path its hook gave")
+        rollout.unlink()
+        self.store.update_session("lead", self.lead, "lead", {"session": "0199a213-lead"})
+        self.assertEqual(run()[0][1], "--sandbox")
+
+
 class WakeTest(RoleCase):
     """A lead in Codex that sits idle is told of the notes that wait for it."""
 

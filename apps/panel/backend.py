@@ -1166,6 +1166,9 @@ and says how to start a role:
 - `command(role, prompt, roots)` is the command line that starts the role
   in a terminal; `roots` are the folders it writes besides its own (the
   state of the harness, the repository of a task's worktree).
+- `resume(role, session, prompt, roots)` is the one that goes on in a
+  session the agent keeps: a lead started again takes up its conversation
+  (`session_to_resume`), it does not begin a new one.
 - `attach(session)` shows a background session in a terminal.
 
 Claude Code keeps its background sessions itself (`claude --bg`), so the
@@ -1188,8 +1191,10 @@ import os
 import hashlib
 import re
 import shutil
+import uuid
 from pathlib import Path
 
+from . import sessions
 from .store import ROLES, HarnessError
 
 HERE = Path(__file__).resolve().parent.parent
@@ -1205,6 +1210,9 @@ PLUGIN = "harness"
 # start itself, the harness outside starts for it).
 ROLE_ENV = "HARNESS_ROLE"
 INSIDE_ENV = "HARNESS_INSIDE"
+
+# What the id of an agent's session looks like, before it goes on a command line: never an option.
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
 def read_role(role: str) -> tuple[dict, str]:
@@ -1258,6 +1266,19 @@ class Agent:
         """The command that gives `text` to session `session` from outside, which starts a turn of one that sits
         idle; `None` when the agent has none."""
         return None
+
+    def new_session(self) -> str | None:
+        """The id a new session in a terminal is started with, where the agent lets the harness choose it; `None`
+        where the agent names its sessions itself (its hooks tell the harness)."""
+        return None
+
+    def keeps(self, recorded: dict, session: str) -> bool:
+        """Whether the agent still has session `session`, recorded as `recorded`, to go on in."""
+        return False
+
+    def resume(self, role: str, session: str, prompt: str | None, roots=()) -> list[str]:
+        """Goes on in session `session` as role `role` in this terminal, with `prompt` as its next message."""
+        raise NotImplementedError
 
     def plugin_files(self, version: str) -> dict[str, str]:
         raise NotImplementedError
@@ -1352,9 +1373,27 @@ class Claude(Agent):
         """Shows background session `session` in this terminal."""
         return [self.program, "attach", session]
 
-    def command(self, role: str, prompt: str | None, roots=()) -> list[str]:
-        """Starts role `role` as the main session, with `prompt` as the first message."""
+    def command(self, role: str, prompt: str | None, roots=(), session: str | None = None) -> list[str]:
+        """Starts role `role` as the main session, with `prompt` as the first message; as session `session` (a
+        UUID, `new_session`) when one is given."""
         line = [self.program, "--agent", f"{PLUGIN}:{role}"]
+        if session:
+            line += ["--session-id", session]
+        if prompt:
+            line.append(prompt)
+        return line
+
+    def new_session(self) -> str | None:
+        return str(uuid.uuid4())
+
+    def keeps(self, recorded: dict, session: str) -> bool:
+        """Claude Code keeps a session as its transcript, written once the session has something to say."""
+        return sessions.transcript(session) is not None
+
+    def resume(self, role: str, session: str, prompt: str | None, roots=()) -> list[str]:
+        """Goes on in session `session`, which keeps its id. The role is named again: its text is read when the
+        agent starts, so a resumed session gets the role as it is now."""
+        line = [self.program, "--agent", f"{PLUGIN}:{role}", "--resume", session]
         if prompt:
             line.append(prompt)
         return line
@@ -1436,12 +1475,23 @@ class Codex(Agent):
         text = json.dumps(self.instructions(role), ensure_ascii=False).replace("\x7f", "\\u007f")
         return [*line, "-c", f"developer_instructions={text}"]
 
-    def command(self, role: str, prompt: str | None, roots=()) -> list[str]:
+    def command(self, role: str, prompt: str | None, roots=(), session: str | None = None) -> list[str]:
         """Starts role `role` in this terminal, with `prompt` as the first message. It writes in its folder and
         `roots` (Codex refuses more folders to a session that only reads, which is what it gives a folder it does
         not trust yet, and the commands of the harness write its state); what it asks before, is the owner's own
-        setting of Codex."""
+        setting of Codex. Codex names the session itself."""
         line = [self.program, "--sandbox", "workspace-write", *self.settings(role, roots)]
+        if prompt:
+            line.append(prompt)
+        return line
+
+    def keeps(self, recorded: dict, session: str) -> bool:
+        """Codex keeps a session as the rollout of its thread."""
+        return sessions.Threads().root(session, recorded.get("transcript")) is not None
+
+    def resume(self, role: str, session: str, prompt: str | None, roots=()) -> list[str]:
+        """Goes on in session `session` (`codex resume`), with the sandbox and the role a new one gets."""
+        line = [self.program, "resume", "--sandbox", "workspace-write", *self.settings(role, roots), session]
         if prompt:
             line.append(prompt)
         return line
@@ -1486,6 +1536,19 @@ def default_name() -> str:
 def of_lead(lead: dict | None):
     """The agent lead `lead` runs in."""
     return adapter((lead or {}).get("agent") or default_name())
+
+
+def session_to_resume(lead: dict | None) -> str | None:
+    """The session of its agent that lead `lead` goes on in when it is started again: the one recorded for it in
+    the agent it runs in, while that agent still keeps it. Else `None`: the lead starts a new session."""
+    recorded = (lead or {}).get("session")
+    agent = of_lead(lead)
+    if not isinstance(recorded, dict) or recorded.get("agent") != agent.name:
+        return None
+    session = recorded.get("session")
+    if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
+        return None
+    return session if agent.keeps(recorded, session) else None
 
 
 def of_task(store, task: dict):
@@ -1953,12 +2016,17 @@ def iteration_text(task: dict) -> str:
     return ""
 
 
-def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict]:
-    """The first message of `role` on lead or task `ref`, the folder it runs in and its environment."""
+def prompt_for(store: Store, role: str, ref: str, resumed: bool = False) -> tuple[str | None, str, dict]:
+    """The first message of `role` on lead or task `ref`, the folder it runs in and its environment. A lead whose
+    session is `resumed` hears that instead of who it is: it goes on in the conversation it had."""
     if role == "lead":
         lead = store.lead(ref)
         folder = lead.get("dir") or os.getcwd()
-        text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        if resumed:
+            text = (f"You are back as the lead of {lead['name']} (lead {lead['id']}): your session was resumed. "
+                    "What you ran in the background ended with it. `harness status` shows the tasks as they are now.")
+        else:
+            text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
         text += " " + agents.of_lead(lead).notes
         waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
         open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")

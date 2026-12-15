@@ -12,7 +12,8 @@ From the window: `state` (answers `state`), `start_lead` (the lead again: shows 
 runs `harness run lead <lead>` in a terminal of this layout where only a shell waits, the one it ran in or one named
 `lead`, else in a new terminal `lead` in its folder; answers `lead_started` with `ok` and `error`), the messages of
 Files (`files.MESSAGE_TYPES`) and of Git
-(`git.MESSAGE_TYPES`); another `type` is an `error`. To the window: `state` (`lead`, `session`, `tasks`, `error`),
+(`git.MESSAGE_TYPES`); another `type` is an `error`. To the window: `state` (`lead`, `session`, `resumable`: the lead
+started again goes on in the session it had, `tasks`, `error`),
 `error` (`error`), and the messages of Files and Git.
 
 `backend.py --search` is the search child of Files.
@@ -30,6 +31,7 @@ from pathlib import Path
 
 from cockpit import files as files_lib
 from cockpit import git as git_lib
+from harness import agents
 from harness import sessions as sessions_lib
 from harness.store import HarnessError, Store, done_time, iteration_of
 
@@ -94,7 +96,8 @@ class Cockpit:
 
     def start_lead(self):
         """The lead again: its terminal shown while it runs, else `harness run lead` in a terminal of this layout where
-        only a shell waits (the one it ran in, else one named `lead`), else in a new terminal `lead` in its folder."""
+        only a shell waits (the one it ran in, else one named `lead`), else in a new terminal `lead` in its folder.
+        `harness run lead` goes on in the session the lead had while its agent keeps it (`resumable` of the state)."""
         if self.starting is not None and time.monotonic() - self.started_at > STOP_S * 6:
             self.starting = None
         if self.lead is None or self.starting is not None:
@@ -176,7 +179,7 @@ class Cockpit:
                          | {"folder": str(self.store.task_dir(task["id"])), "sessions": found, "done_at": None, "iteration": iteration_of(task)})
         self.sessions.forget(pids)
         return {"lead": {key: lead.get(key) for key in ("id", "name", "dir")}, "session": lead_session,
-                "tasks": tasks, "error": None}
+                "resumable": agents.session_to_resume(lead) is not None, "tasks": tasks, "error": None}
 
     def update(self, terminals):
         try:

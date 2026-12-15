@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The modules of each app's backend, `package.module`, in the order they load; the last one has `main(argv, script)`.
 APPS = {
-    "cockpit": ("harness.store", "harness.sessions", "cockpit.files", "cockpit.git", "cockpit.main"),
+    "cockpit": ("harness.store", "harness.sessions", "harness.agents", "cockpit.files", "cockpit.git", "cockpit.main"),
     "panel": ("harness.store", "harness.sessions", "harness.agents", "harness.background", "harness.tasks", "panel.main"),
     "notes": ("harness.store", "harness.sessions", "notes.main"),
 }

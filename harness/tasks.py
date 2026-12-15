@@ -234,12 +234,17 @@ def iteration_text(task: dict) -> str:
     return ""
 
 
-def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict]:
-    """The first message of `role` on lead or task `ref`, the folder it runs in and its environment."""
+def prompt_for(store: Store, role: str, ref: str, resumed: bool = False) -> tuple[str | None, str, dict]:
+    """The first message of `role` on lead or task `ref`, the folder it runs in and its environment. A lead whose
+    session is `resumed` hears that instead of who it is: it goes on in the conversation it had."""
     if role == "lead":
         lead = store.lead(ref)
         folder = lead.get("dir") or os.getcwd()
-        text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
+        if resumed:
+            text = (f"You are back as the lead of {lead['name']} (lead {lead['id']}): your session was resumed. "
+                    "What you ran in the background ended with it. `harness status` shows the tasks as they are now.")
+        else:
+            text = f"You lead {lead['name']} (lead {lead['id']}). `harness status` shows its tasks."
         text += " " + agents.of_lead(lead).notes
         waiting = sum(1 for note in store.notes(ref) if note.get("state") == "waiting")
         open_notes = sum(1 for note in store.notes(ref) if note.get("state") == "delivered")

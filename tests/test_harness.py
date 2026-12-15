@@ -480,6 +480,52 @@ class CliTest(unittest.TestCase):
         self.assertIn('harness note inbox "$HARNESS_LEAD"', text)
         self.assertEqual(env["HARNESS_LEAD"], lead)
 
+    def test_a_lead_started_again_goes_on_in_the_session_it_had(self):
+        claude = Path(tempfile.mkdtemp())
+        patcher = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(os.chdir, os.getcwd())
+        _, lead, _ = self.harness("lead", "new", "Billing", "--dir", tempfile.mkdtemp())
+
+        def run(*more):
+            with mock.patch("os.execvp") as start:
+                self.assertEqual(self.harness("run", "lead", lead, *more)[0], 0)
+            return start.call_args.args[1], json.loads(self.harness("lead", "show", lead)[1])["session"]
+
+        # The first time a new session, whose id the harness chooses and records.
+        line, session = run()
+        self.assertEqual(line[:4], ["claude", "--agent", "harness:lead", "--session-id"])
+        first = line[4]
+        self.assertRegex(first, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertIn("You lead Billing", line[5])
+        self.assertEqual((session["session"], session["pid"]), (first, os.getpid()))
+        # Claude Code kept nothing of it (it never said a word): a new one again.
+        line, _ = run()
+        second = line[4]
+        self.assertEqual((line[3], second != first), ("--session-id", True))
+        # With its transcript there, the lead goes on in it, and hears so.
+        (claude / "projects" / "p").mkdir(parents=True)
+        (claude / "projects" / "p" / f"{second}.jsonl").write_text("{}\n")
+        line, session = run()
+        self.assertEqual(line[:5], ["claude", "--agent", "harness:lead", "--resume", second])
+        self.assertIn("your session was resumed", line[5])
+        self.assertIn("harness note wait", line[5])
+        self.assertNotIn("You lead Billing", line[5])
+        self.assertEqual(session["session"], second)
+        # Asked for a new one.
+        line, session = run("--new")
+        self.assertEqual(line[3], "--session-id")
+        self.assertNotIn(line[4], (first, second))
+        self.assertEqual(session["session"], line[4])
+        # What is no id of a session never goes on a command line, and a session of another agent is not this one's.
+        store = Store()
+        (claude / "projects" / "p" / "--version.jsonl").write_text("{}\n")
+        store.update_session("lead", lead, "lead", {"session": "--version"})
+        self.assertEqual(run()[0][3], "--session-id")
+        store.update_session("lead", lead, "lead", {"session": second, "agent": "codex"})
+        self.assertEqual(run()[0][3], "--session-id")
+
     def test_a_worker_on_a_task_in_spec_makes_its_worktree_and_starts_the_work(self):
         repo = repository()
         _, task, _ = self.harness("task", "new", "Retry", "--repo", repo)
