@@ -359,6 +359,21 @@ class RunTest(RoleCase):
         self.assertEqual(opened.call_args.args[1], ["codex", "resume", "0199a213-worker"])
         moved.assert_called_once_with(worktree)
 
+    def test_a_worker_in_a_folder_that_is_no_repository_works_there_and_nothing_is_committed(self):
+        folder = os.path.realpath(tempfile.mkdtemp())
+        self.task = self.store.new_task("Tidy the notes", self.lead, folder)["id"]
+        os.environ["FAKE_CODEX_HANDS_OVER"] = "1"
+        cli.move(self.store, self.task, "working", None)
+        self.until(lambda: self.store.task(self.task).get("approved"), "the reviewer approves the task")
+        self.until(lambda: not sessions_lib.held(self.session("reviewer").get("mark")), "the reviewer ends")
+        task = self.store.task(self.task)
+        self.assertEqual((task["phase"], task["worktree"], task["branch"]), ("delivery", None, None))
+        self.assertEqual(os.listdir(folder), ["retry.txt"], "the worker wrote in the folder, which got no git folder")
+        text = cli.prompt_for(self.store, "worker", self.task)[0]
+        self.assertIn("no git repository", text)
+        self.assertNotIn("Do not commit", text)
+        self.assertIn("+retry twice", cli.change_of(self.store, self.task))
+
     def test_a_role_asked_for_from_inside_a_sandbox_is_started_by_the_harness_outside(self):
         with mock.patch.dict(os.environ, {"HARNESS_INSIDE": "codex"}):
             task = cli.move(self.store, self.task, "working", None)

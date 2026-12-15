@@ -265,7 +265,7 @@ class Store:
 
     def remove_lead(self, lead: str, tasks: str = "keep") -> dict:
         """Removes lead `lead`. Its tasks stay without a lead (`keep`) or go with it (`delete`: the folder of each task
-        in the state, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
+        in the state and its snapshot, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
         `delivery`, where a worker or a reviewer may run, and then nothing changes."""
         if tasks not in ("keep", "delete"):
             raise HarnessError("the tasks of a removed lead are kept (keep) or deleted (delete)")
@@ -288,6 +288,8 @@ class Store:
             for task in own:
                 if tasks == "delete":
                     shutil.rmtree(self.task_dir(task["id"]))
+                    # What the task kept of a folder that is no repository (`harness.tasks.take_snapshot`).
+                    shutil.rmtree(self.root / "snapshots" / task["id"], ignore_errors=True)
                 else:
                     task["lead"] = None
                     task["updated"] = now()

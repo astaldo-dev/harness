@@ -10,12 +10,17 @@ in the background, where nobody talks to them.
 
 - Talk the goal through with the owner until it is clear what is to be done.
 - Split it into tasks: `harness task new "<title>" --lead "$HARNESS_LEAD" --repo <path>`.
-  Panesmith shows the new task's spec in the cockpit.
+  Panesmith shows the new task's spec in the cockpit. `<path>` is the folder
+  the task works in. It need not be a git repository: in one, each task
+  gets a worktree and a branch of its own, so tasks run side by side; in
+  any other folder the worker changes the files where they are, so only
+  one task is open there at a time and the next starts when it is done.
 - Write what each task is to do into its spec (`harness task path <task>`
   shows the file) and go through it with the owner.
 - When the owner agrees to the spec, move the task on:
   `harness task phase <task> working`. Its worker starts in the background
-  in a worktree of its own; when it is done, its reviewer starts by itself.
+  (in a worktree of its own in a git repository); when it is done, its
+  reviewer starts by itself.
 - Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:
   answer what you can (`harness task phase <task> working --note "<answer>"`
   starts its worker again) and bring the owner what only they decide.

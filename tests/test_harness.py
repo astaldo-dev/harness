@@ -267,6 +267,104 @@ class CliTest(unittest.TestCase):
         # Again: the same worktree.
         self.assertEqual(self.harness("task", "worktree", task)[1], folder)
 
+    def plain_folder(self) -> str:
+        """A folder with two files that is no git repository."""
+        folder = os.path.realpath(tempfile.mkdtemp())
+        (Path(folder) / "kept.txt").write_text("one\n")
+        (Path(folder) / "old.txt").write_text("goes\n")
+        return folder
+
+    def test_a_task_in_a_folder_that_is_no_repository_works_there_and_shows_what_changed(self):
+        folder = self.plain_folder()
+        _, task, _ = self.harness("task", "new", "Tidy the notes", "--repo", folder)
+        self.assertEqual(self.harness("task", "phase", task, "working")[0], 0)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        snapshot = Path(self.state) / "snapshots" / task
+        self.assertEqual((shown["worktree"], shown["branch"], shown["snapshot"]), (None, None, str(snapshot)))
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(os.listdir(folder)), ["kept.txt", "old.txt"], "the folder itself gets nothing")
+        self.assertEqual(self.harness("task", "worktree", task)[1], folder)
+        store = Store()
+        text, where, _ = cli.prompt_for(store, "worker", task)
+        self.assertEqual(where, folder)
+        self.assertIn(f"Work in {folder}.", text)
+        self.assertIn("no git repository", text)
+        self.assertNotIn("on branch", text)
+        # The worker changes a file, removes one and adds one, then hands the task over.
+        (Path(folder) / "kept.txt").write_text("one\ntwo\n")
+        (Path(folder) / "old.txt").unlink()
+        (Path(folder) / "new.txt").write_text("fresh\n")
+        self.assertEqual(self.harness("task", "phase", task, "delivery")[0], 0)
+        self.assertIn(f"`harness task diff {task}`", cli.prompt_for(store, "reviewer", task)[0])
+        code, diff, _ = self.harness("task", "diff", task)
+        self.assertEqual(code, 0)
+        for part in ("+two", "+++ b/new.txt", "+fresh", "deleted file mode", "--- a/old.txt"):
+            self.assertIn(part, diff)
+        # What a role left in the snapshot's configuration does not run.
+        marker = Path(self.state) / "ran"
+        (snapshot / "config").write_text(f"[core]\n\tbare = true\n[diff]\n\texternal = touch {marker}\n")
+        self.assertIn("+two", self.harness("task", "diff", task)[1])
+        self.assertFalse(marker.exists())
+        # Another iteration goes on against the same snapshot; a done task keeps none.
+        self.assertEqual(self.harness("task", "phase", task, "working", "--note", "more")[0], 0)
+        self.assertIn("+two", self.harness("task", "diff", task)[1])
+        self.harness("task", "phase", task, "delivery")
+        self.assertEqual(self.harness("task", "phase", task, "done")[0], 0)
+        self.assertFalse(snapshot.exists())
+        code, _, err = self.harness("task", "diff", task)
+        self.assertEqual(code, 1)
+        self.assertIn("no snapshot", err)
+        # Reopened, it starts from the folder as it is now, also when the folder became a repository meanwhile.
+        subprocess.run(["git", "-C", folder, "init", "-q", "-b", "main"], check=True)
+        self.assertEqual(self.harness("task", "reopen", task, "--note", "one more thing")[0], 0)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual((shown["worktree"], shown["branch"]), (None, None))
+        self.assertEqual(self.harness("task", "diff", task), (0, "", ""))
+
+    def test_one_task_at_a_time_is_open_in_a_folder_that_is_no_repository(self):
+        folder = self.plain_folder()
+        (Path(folder) / "inner").mkdir()
+        _, first, _ = self.harness("task", "new", "First", "--repo", folder)
+        _, second, _ = self.harness("task", "new", "Second", "--repo", folder)
+        _, inner, _ = self.harness("task", "new", "Inner", "--repo", str(Path(folder) / "inner"))
+        _, apart, _ = self.harness("task", "new", "Apart", "--repo", repository())
+        self.assertEqual(self.harness("task", "phase", first, "working")[0], 0)
+        for other in (second, inner):
+            code, _, err = self.harness("task", "phase", other, "working")
+            self.assertEqual(code, 1)
+            self.assertIn(f"task {first} is still open", err)
+            self.assertIn("no git repository", err)
+            self.assertEqual(json.loads(self.harness("task", "show", other)[1])["phase"], "spec")
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        with mock.patch("os.execvp") as start:
+            self.assertEqual(self.harness("run", "worker", second)[0], 1)
+        start.assert_not_called()
+        # A repository gives each task a worktree of its own: it is not held up.
+        self.assertEqual(self.harness("task", "phase", apart, "working")[0], 0)
+        # In delivery the first one is still open; done, it lets the next one in, and is not reopened beside it.
+        self.harness("task", "phase", first, "delivery")
+        self.assertEqual(self.harness("task", "phase", second, "working")[0], 1)
+        self.harness("task", "phase", first, "done")
+        self.assertEqual(self.harness("task", "phase", second, "working")[0], 0)
+        code, _, err = self.harness("task", "reopen", first, "--note", "again")
+        self.assertEqual(code, 1)
+        self.assertIn(f"task {second} is still open", err)
+
+    def test_the_change_of_a_task_on_a_branch_is_its_diff_against_its_base(self):
+        repo = repository()
+        _, task, _ = self.harness("task", "new", "Retry", "--repo", repo)
+        code, _, err = self.harness("task", "diff", task)
+        self.assertEqual(code, 1)
+        self.assertIn("has no change yet", err)
+        folder = self.harness("task", "worktree", task)[1]
+        (Path(folder) / "retry.txt").write_text("twice\n")
+        self.git(folder, "add", "-A")
+        self.git(folder, "-c", "user.email=t@x.test", "-c", "user.name=t", "commit", "-q", "-m", "retry")
+        code, diff, _ = self.harness("task", "diff", task)
+        self.assertEqual(code, 0)
+        self.assertIn("+twice", diff)
+
     def test_says_what_is_wrong_with_exit_code_1(self):
         code, _, err = self.harness("task", "phase", "nothing", "done")
         self.assertEqual(code, 1)

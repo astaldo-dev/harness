@@ -2,7 +2,7 @@
 
 The harness of [Panesmith](https://astaldo.dev): a way of working with
 coding agents in which a **lead** plans with you, **workers** do one task
-each in a worktree of its own, a **reviewer** checks every change, and
+each, in a worktree of its own, a **reviewer** checks every change, and
 a task is done when you say so. You see all of it in Panesmith: the control panel of
 the tasks, the cockpit of each lead with its agents, files and git, the
 notes you send the leads, and the terminals the agents run in.
@@ -16,7 +16,7 @@ repository and make the harness your own.
 | Role | What it does |
 |---|---|
 | `lead` | Plans the work with you, writes a spec for each task, follows the tasks. Writes no code. |
-| `worker` | Does one task in its worktree as its spec says, then hands it to delivery. |
+| `worker` | Does one task in its folder as its spec says, then hands it to delivery. |
 | `reviewer` | Checks the change against the spec; sends it back or approves it for you. Changes no files. |
 
 The roles in `roles/` are a starting point, not a method: each ends with
@@ -28,6 +28,13 @@ You talk only to the lead. It writes a spec for each task with you; when you
 agree, it moves the task to `working`, and the worker starts by itself in the
 background, in a worktree of its own. When the worker is done, the reviewer
 starts by itself too. `harness attach <task>` shows one of them in a terminal.
+
+The folder of a task need not be a git repository. In one, each task has a
+worktree and a branch of its own, so tasks run side by side and nothing
+touches your files until you merge. In any other folder the worker changes
+the files where they are: only one task is open there at a time, and the
+reviewer sees what changed since the task started (`harness task diff`),
+from a snapshot the harness keeps outside your folder while the task is open.
 
 A task goes `spec` → `working` → `delivery` → `done`. In `delivery` the
 reviewer checks it: it sends it back to `working` with what to fix, or

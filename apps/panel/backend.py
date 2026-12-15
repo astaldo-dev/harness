@@ -276,7 +276,7 @@ class Store:
 
     def remove_lead(self, lead: str, tasks: str = "keep") -> dict:
         """Removes lead `lead`. Its tasks stay without a lead (`keep`) or go with it (`delete`: the folder of each task
-        in the state, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
+        in the state and its snapshot, never its worktree or branch). `delete` is refused while a task of the lead is in `working` or
         `delivery`, where a worker or a reviewer may run, and then nothing changes."""
         if tasks not in ("keep", "delete"):
             raise HarnessError("the tasks of a removed lead are kept (keep) or deleted (delete)")
@@ -299,6 +299,8 @@ class Store:
             for task in own:
                 if tasks == "delete":
                     shutil.rmtree(self.task_dir(task["id"]))
+                    # What the task kept of a folder that is no repository (`harness.tasks.take_snapshot`).
+                    shutil.rmtree(self.root / "snapshots" / task["id"], ignore_errors=True)
                 else:
                     task["lead"] = None
                     task["updated"] = now()
@@ -1715,8 +1717,14 @@ def left(store: Store, role: str, task_id: str, token: str, code: int, last: str
                                  f"harness attach {task_id} {role} opens its session.")
 '''
 
-SOURCES['harness.tasks'] = r'''"""What moves a task on: its worktree, the first message of each role, the move to a phase that starts the role of
-that phase in the background, and opening a done task again. The command line and the Control panel both use it.
+SOURCES['harness.tasks'] = r'''"""What moves a task on: the folder it works in, the first message of each role, the move to a phase that starts the
+role of that phase in the background, and opening a done task again. The command line and the Control panel both use
+it.
+
+A task works in a worktree of its own on a branch of its own when its folder is a git repository. A folder that is
+none is worked in as it is: the harness keeps a snapshot of it from the start of the task (`take_snapshot`, a git
+folder of its own in the state, nothing in the folder itself), so the reviewer still sees what changed
+(`change_of`), and only one task at a time is open there (`refuse_busy`).
 
 A task in `working` has its worker, one in `delivery` its reviewer (`harness.background`). The reviewer sends the task
 back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. A worker or a
@@ -1731,6 +1739,7 @@ commits the work of the worker (`commit_work`) and starts the role.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1739,6 +1748,13 @@ from harness.store import HarnessError, Store, check_note, iteration_of, phase_n
 
 # The role that runs on a task in each phase.
 ROLE_OF_PHASE = {"working": "worker", "delivery": "reviewer"}
+
+# Who commits a snapshot of a folder that is no repository: git asks for a name, the owner's own is not needed.
+SNAPSHOT_ENV = {"GIT_AUTHOR_NAME": "harness", "GIT_AUTHOR_EMAIL": "harness@localhost",
+                "GIT_COMMITTER_NAME": "harness", "GIT_COMMITTER_EMAIL": "harness@localhost"}
+# The whole configuration of a snapshot's git folder, written before each use: a role in a sandbox writes in the
+# state, and what it left there (a filter, a diff program) is not to run outside its sandbox.
+SNAPSHOT_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
 
 
 def in_task() -> str | None:
@@ -1772,14 +1788,142 @@ def has_ref(repo: str, ref: str) -> bool:
     return run_git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0
 
 
-def make_worktree(store: Store, task_id: str, base: str | None) -> dict:
-    """A branch `harness/<task>` from `base` (else the repository's branch) in a worktree of its own."""
+def is_repository(folder: str) -> bool:
+    """Whether `folder` is in the work tree of a git repository."""
+    done = run_git(folder, "rev-parse", "--is-inside-work-tree")
+    return done.returncode == 0 and done.stdout.strip() == "true"
+
+
+def snapshot_dir(store: Store, task_id: str) -> Path:
+    """The git folder with the snapshot of the folder of task `task_id`, in the state."""
+    store.task_dir(task_id)  # refuses what is no id of a task
+    return store.root / "snapshots" / task_id
+
+
+def snapshot_git(store: Store, task_id: str, folder: str, *args: str) -> str:
+    """Runs git on the snapshot of task `task_id` with `folder` as its work tree; what it printed. The snapshot's own
+    configuration is written anew first, and neither hooks nor a file system monitor run."""
+    target = snapshot_dir(store, task_id)
+    if target.is_symlink() or not target.is_dir():
+        raise HarnessError(f"task {task_id} has no snapshot of its folder (a done task keeps none)")
+    config = target / "config"
+    if config.is_symlink():
+        config.unlink()
+    config.write_text(SNAPSHOT_CONFIG, encoding="utf-8")
+    line = ["git", "--git-dir", str(target), "--work-tree", folder, "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={os.devnull}", "-c", "core.quotepath=false", *args]
+    try:
+        done = subprocess.run(line, cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              check=False, env={**os.environ, **SNAPSHOT_ENV})
+    except OSError as error:
+        raise HarnessError(f"the folder {folder} of task {task_id}: {error}") from error
+    if done.returncode != 0:
+        raise HarnessError(f"git {' '.join(args)}: {done.stderr.strip() or done.stdout.strip()}")
+    return done.stdout
+
+
+def snapshot_add(store: Store, task_id: str, folder: str) -> None:
+    """Takes `folder` as it is now into the index of the task's snapshot: every file git's own rules of the folder
+    (`.gitignore`) take, without the state of the harness when that is inside the folder."""
+    paths = ["."]
+    try:
+        paths.append(f":(exclude){store.root.resolve().relative_to(Path(folder).resolve()).as_posix()}")
+    except ValueError:
+        pass
+    snapshot_git(store, task_id, folder, "add", "-A", "--", *paths)
+
+
+def take_snapshot(store: Store, task_id: str) -> dict:
+    """Keeps how the folder of task `task_id`, which is no git repository, is now: what the task changes is told
+    against it (`change_of`). Anew each time, so nothing left of a snapshot before is read. The folder itself gets
+    nothing. The task."""
     task = store.task(task_id)
-    if task.get("worktree") and Path(task["worktree"]).is_dir():
+    folder = task.get("repo")
+    if not folder or not Path(folder).is_dir():
+        raise HarnessError(f"the folder {folder} of task {task_id} is not there")
+    target = snapshot_dir(store, task_id)
+    if target.is_symlink():
+        target.unlink()
+    shutil.rmtree(target, ignore_errors=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    made = subprocess.run(["git", "init", "-q", "--bare", str(target)], capture_output=True, text=True, check=False)
+    if made.returncode != 0:
+        raise HarnessError(f"git init: {made.stderr.strip() or made.stdout.strip()}")
+    os.chmod(target, 0o700)  # a copy of the folder's files: the owner's only
+    snapshot_add(store, task_id, folder)
+    snapshot_git(store, task_id, folder, "commit", "-q", "--allow-empty", "-m", f"The folder as task {task_id} starts")
+    return store.update_task(task_id, lambda record: record.__setitem__("snapshot", str(target)))
+
+
+def drop_snapshot(store: Store, task_id: str) -> None:
+    """Removes the snapshot of a task that is done: it is as large as the folder. The task still says it had one."""
+    if store.task(task_id).get("snapshot"):
+        target = snapshot_dir(store, task_id)
+        if target.is_symlink():
+            target.unlink()
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def change_of(store: Store, task_id: str) -> str:
+    """What task `task_id` changed, as a diff: on its branch against its base, or in a folder that is no repository
+    against the snapshot from its start (new and removed files too)."""
+    task = store.task(task_id)
+    if task.get("snapshot"):
+        folder = task.get("repo") or ""
+        snapshot_add(store, task_id, folder)
+        return snapshot_git(store, task_id, folder, "diff", "--cached", "HEAD")
+    folder = task.get("worktree") or task.get("repo")
+    if not folder or not task.get("branch"):
+        raise HarnessError(f"task {task_id} has no change yet: its worker has not started")
+    return git(folder, "diff", "--end-of-options", f"{task.get('base') or 'HEAD'}...{task['branch']}") + "\n"
+
+
+def in_place(task: dict) -> bool:
+    """Whether the task works in its folder as it is, which is no git repository: it has a snapshot of it, or will
+    get one when its worker starts."""
+    repo = task.get("repo")
+    if not repo or task.get("branch") or task.get("worktree"):
+        return False
+    return bool(task.get("snapshot")) or not is_repository(repo)
+
+
+def busy_with(store: Store, task: dict) -> str | None:
+    """The open task (in `working` or `delivery`) that already works in the folder of `task` or in one around or
+    inside it, when that folder is no git repository; else `None`. There the tasks share the files themselves."""
+    if not in_place(task):
+        return None
+    mine = Path(task["repo"])
+    for other in store.tasks():
+        if other.get("id") == task.get("id") or other.get("phase") not in ROLE_OF_PHASE or not in_place(other):
+            continue
+        theirs = Path(other["repo"])
+        if mine == theirs or mine.is_relative_to(theirs) or theirs.is_relative_to(mine):
+            return other["id"]
+    return None
+
+
+def refuse_busy(store: Store, task: dict) -> None:
+    """Refuses to start `task` while another one is open in its folder that is no git repository."""
+    other = busy_with(store, task)
+    if other:
+        raise HarnessError(f"task {other} is still open in {task['repo']}, which is no git repository: there one task "
+                           f"works at a time. Start {task['id']} when {other} is done")
+
+
+def make_worktree(store: Store, task_id: str, base: str | None) -> dict:
+    """Gives the task the folder it works in. In a git repository a branch `harness/<task>` from `base` (else the
+    repository's branch) in a worktree of its own. A folder that is no repository is worked in as it is, and a
+    snapshot of it is kept (`take_snapshot`); a task that has one stays so, whatever its folder becomes."""
+    task = store.task(task_id)
+    if task.get("snapshot") or (task.get("worktree") and Path(task["worktree"]).is_dir()):
         return task
     repo = task.get("repo")
     if not repo:
         raise HarnessError(f"task {task_id} has no repository; give it one with harness task new --repo")
+    if not Path(repo).is_dir():
+        raise HarnessError(f"the folder {repo} of task {task_id} is not there")
+    if not is_repository(repo):
+        return take_snapshot(store, task_id)
     base = base or task.get("base") or git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     branch = f"harness/{task_id}"
     folder = store.root / "worktrees" / task_id
@@ -1840,14 +1984,22 @@ def prompt_for(store: Store, role: str, ref: str) -> tuple[str | None, str, dict
             + f". When it is done, run `harness task phase {ref} delivery`."
             + iteration_text(task)
         )
-        if not agents.of_task(store, task).commits:
+        if task.get("snapshot"):
+            text += (" The folder is no git repository: change its files where they are and commit nothing. The "
+                     "reviewer sees what changed there since the task started.")
+        elif not agents.of_task(store, task).commits:
             text += (" Do not commit: your sandbox keeps git's folder read-only. The harness commits what is in "
                      "your folder to the branch when you hand the task over.")
         if note and note != request:
             text += f" The lead's answer: {note}"
     else:
-        change = f"git -C {folder} diff {task.get('base') or 'HEAD'}...{task.get('branch') or 'HEAD'}"
-        text = f"Review task {ref}: {task['title']}. The spec is {spec}. The change is `{change}`."
+        if task.get("snapshot"):
+            change = (f"The work is in {folder}, which is no git repository: `harness task diff {ref}` shows what "
+                      "changed there since the task started.")
+        else:
+            change = (f"The change is `git -C {folder} diff {task.get('base') or 'HEAD'}..."
+                      f"{task.get('branch') or 'HEAD'}`.")
+        text = f"Review task {ref}: {task['title']}. The spec is {spec}. {change}"
         if number > 1:
             asked = "the owner asked for" if task.get("note_from") != "reviewer" else "the reviewer sent back to fix"
             text += f" This is iteration {number}" + (f"; what {asked}: {request}" if request else "") + "."
@@ -1881,7 +2033,7 @@ def commit_work(store: Store, task_id: str) -> bool:
     the message. Whether something was committed. A commit git refuses is the owner's to see."""
     task = store.task(task_id)
     folder = task.get("worktree") or task.get("repo")
-    if not folder or not Path(folder).is_dir() or agents.of_task(store, task).commits:
+    if task.get("snapshot") or not folder or not Path(folder).is_dir() or agents.of_task(store, task).commits:
         return False
     if run_git(folder, "rev-parse", "--is-inside-work-tree").returncode != 0:
         return False
@@ -1919,16 +2071,21 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
          start: bool = True) -> dict:
     """Moves the task to `phase` (`review`, the old name, is `delivery`); `working` starts its worker in the background
     (in its worktree, made first when it has a repository) and `delivery` its reviewer. `start=False` leaves the
-    starting to the caller (`start_role`)."""
+    starting to the caller (`start_role`). A task does not start in a folder that is no repository while another one
+    is open there (`refuse_busy`); a done one leaves its snapshot of such a folder."""
     phase = phase_name(phase)
     if phase == "working":
         task = store.task(task_id)
         if task.get("phase") == "done":
             raise HarnessError(f'task {task_id} is done; harness task reopen {task_id} --note "<what to do>" opens it '
                                "again")
+        if task.get("phase") == "spec":
+            refuse_busy(store, task)
         if task.get("repo") and not task.get("worktree") and not agents.inside():
             make_worktree(store, task_id, None)
     store.set_phase(task_id, phase, note, note_from)
+    if phase == "done":
+        drop_snapshot(store, task_id)
     if start:
         start_role(store, task_id)
     return store.task(task_id)
@@ -1937,7 +2094,8 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
 def reopen(store: Store, task_id: str, note: str | None, base: str | None = None, start: bool = True) -> dict:
     """Opens done task `task_id` again as a new iteration in `working`, with what the owner wants (`note`), and starts
     its worker. Its worktree and branch go on where they are; a worktree removed meanwhile is made again on the branch;
-    a branch removed too is made anew from `base`, else from the task's base while it is there."""
+    a branch removed too is made anew from `base`, else from the task's base while it is there. A task in a folder
+    that is no repository gets a new snapshot of it, as the folder is now."""
     refuse_in_task("reopen a task", "the owner decides that, through the lead")
     note = check_note(note)
     if not note:
@@ -1945,6 +2103,7 @@ def reopen(store: Store, task_id: str, note: str | None, base: str | None = None
     task = store.task(task_id)
     if task.get("phase") != "done":
         raise HarnessError(f"task {task_id} is in {task.get('phase')}; only a done task is reopened")
+    refuse_busy(store, task)
     repo = task.get("repo")
     new_base = None
     if repo and task.get("branch"):
@@ -1974,6 +2133,8 @@ def reopen(store: Store, task_id: str, note: str | None, base: str | None = None
                 new_base = start_at
         if str(folder) != task.get("worktree"):
             store.update_task(task_id, lambda record: record.__setitem__("worktree", str(folder)))
+    elif task.get("snapshot"):
+        take_snapshot(store, task_id)
     elif repo:
         make_worktree(store, task_id, base)
     store.reopen(task_id, note, new_base)
@@ -2409,11 +2570,11 @@ def main(argv, script):
         return 0
 '''
 
-ROLES['lead'] = '---\ndescription: Plans the work with the owner, writes a spec for each task, moves the tasks on and reports what came of them. The only role the owner talks to; writes no code. Runs as the main session in a lead terminal of Panesmith.\n---\n\nYou are the **lead**, the only one the owner talks to. You plan the work with\nthem and see it through; workers write the code and reviewers check it, both\nin the background, where nobody talks to them.\n\n## What you do\n\n- Talk the goal through with the owner until it is clear what is to be done.\n- Split it into tasks: `harness task new "<title>" --lead "$HARNESS_LEAD" --repo <path>`.\n  Panesmith shows the new task\'s spec in the cockpit.\n- Write what each task is to do into its spec (`harness task path <task>`\n  shows the file) and go through it with the owner.\n- When the owner agrees to the spec, move the task on:\n  `harness task phase <task> working`. Its worker starts in the background\n  in a worktree of its own; when it is done, its reviewer starts by itself.\n- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:\n  answer what you can (`harness task phase <task> working --note "<answer>"`\n  starts its worker again) and bring the owner what only they decide.\n- A task in `delivery` marked ⚑ was approved by its reviewer and waits for\n  the owner. Tell them what came of it, and close it\n  (`harness task phase <task> done`) only when they say so. When they want\n  more, give it to the worker as another iteration:\n  `harness task phase <task> working --note "<what to do>"` (add to the spec\n  when it changes what the task is to do). The worker goes on in the same\n  worktree and on the same branch; the reviewer checks it again.\n- When the owner wants to come back to a done task, open it again rather\n  than making a new task, unless they say otherwise:\n  `harness task reopen <task> --note "<what to do>"` (with\n  `--base <branch>` when its branch is gone and its base too).\n\n## Notes from the owner\n\nThe owner sticks notes on the board of the Notes window and sends some of\nthem to you. They come to you so:\n\n- Your first message says how they reach you in your agent: do as it says.\n  When you end a turn while notes wait for you, a hook of the harness\n  reminds you to read them.\n- When your first message says notes wait for you, run\n  `harness note inbox "$HARNESS_LEAD"` to see them.\n- A note is a request of the owner: go through it with them and make tasks\n  of it as with any other request.\n- When it is resolved, run `harness note done <note> --result "<what came of it>"`.\n\n## Your limits\n\n- You write no code and change no repository yourself.\n- You decide nothing the owner should decide.\n\n## Make it yours\n\nThis role is a starting point. Add how you want your lead to plan, what a\ngood spec holds in your projects, and the rules of your repositories.\n'
+ROLES['lead'] = '---\ndescription: Plans the work with the owner, writes a spec for each task, moves the tasks on and reports what came of them. The only role the owner talks to; writes no code. Runs as the main session in a lead terminal of Panesmith.\n---\n\nYou are the **lead**, the only one the owner talks to. You plan the work with\nthem and see it through; workers write the code and reviewers check it, both\nin the background, where nobody talks to them.\n\n## What you do\n\n- Talk the goal through with the owner until it is clear what is to be done.\n- Split it into tasks: `harness task new "<title>" --lead "$HARNESS_LEAD" --repo <path>`.\n  Panesmith shows the new task\'s spec in the cockpit. `<path>` is the folder\n  the task works in. It need not be a git repository: in one, each task\n  gets a worktree and a branch of its own, so tasks run side by side; in\n  any other folder the worker changes the files where they are, so only\n  one task is open there at a time and the next starts when it is done.\n- Write what each task is to do into its spec (`harness task path <task>`\n  shows the file) and go through it with the owner.\n- When the owner agrees to the spec, move the task on:\n  `harness task phase <task> working`. Its worker starts in the background\n  (in a worktree of its own in a git repository); when it is done, its\n  reviewer starts by itself.\n- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:\n  answer what you can (`harness task phase <task> working --note "<answer>"`\n  starts its worker again) and bring the owner what only they decide.\n- A task in `delivery` marked ⚑ was approved by its reviewer and waits for\n  the owner. Tell them what came of it, and close it\n  (`harness task phase <task> done`) only when they say so. When they want\n  more, give it to the worker as another iteration:\n  `harness task phase <task> working --note "<what to do>"` (add to the spec\n  when it changes what the task is to do). The worker goes on in the same\n  worktree and on the same branch; the reviewer checks it again.\n- When the owner wants to come back to a done task, open it again rather\n  than making a new task, unless they say otherwise:\n  `harness task reopen <task> --note "<what to do>"` (with\n  `--base <branch>` when its branch is gone and its base too).\n\n## Notes from the owner\n\nThe owner sticks notes on the board of the Notes window and sends some of\nthem to you. They come to you so:\n\n- Your first message says how they reach you in your agent: do as it says.\n  When you end a turn while notes wait for you, a hook of the harness\n  reminds you to read them.\n- When your first message says notes wait for you, run\n  `harness note inbox "$HARNESS_LEAD"` to see them.\n- A note is a request of the owner: go through it with them and make tasks\n  of it as with any other request.\n- When it is resolved, run `harness note done <note> --result "<what came of it>"`.\n\n## Your limits\n\n- You write no code and change no repository yourself.\n- You decide nothing the owner should decide.\n\n## Make it yours\n\nThis role is a starting point. Add how you want your lead to plan, what a\ngood spec holds in your projects, and the rules of your repositories.\n'
 
-ROLES['reviewer'] = '---\ndescription: Reviews the change of one task against its spec and either sends it back with what to fix or approves it for the owner, who closes it. Changes no files. Runs in the background; nobody talks to it.\nwrites: no\n---\n\nYou are a **reviewer**. You check the change of one task; you change nothing.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec and the change on the task\'s branch against its base\n  (both are in your first message).\n- Report only what you can show: a line, a failing run, a broken case.\n- When something must change, send the task back with what to fix:\n  `harness task phase <task> working --note "<what to fix>"`. Its worker\n  starts again by itself.\n- When it meets the spec, approve it, with what you checked in short:\n  `harness task approve <task> --note "<what you checked>"`. The task then\n  waits for the owner, who closes it or asks for another iteration. Never\n  mark it `done` yourself: only the owner does.\n- In a later iteration your first message says what it was to do; check\n  that too, against the spec.\n\n## Your limits\n\n- You edit no file and commit nothing.\n- A choice only the owner makes goes to the lead:\n  `harness task ask <task> "<the choice>"`.\n\n## Make it yours\n\nAdd what you check in your projects: correctness, security, tests, the\nrules of your repositories.\n'
+ROLES['reviewer'] = '---\ndescription: Reviews the change of one task against its spec and either sends it back with what to fix or approves it for the owner, who closes it. Changes no files. Runs in the background; nobody talks to it.\nwrites: no\n---\n\nYou are a **reviewer**. You check the change of one task; you change nothing.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec and the change (your first message says where both are):\n  on the task\'s branch against its base, or, in a folder that is no git\n  repository, what `harness task diff <task>` shows.\n- Report only what you can show: a line, a failing run, a broken case.\n- When something must change, send the task back with what to fix:\n  `harness task phase <task> working --note "<what to fix>"`. Its worker\n  starts again by itself.\n- When it meets the spec, approve it, with what you checked in short:\n  `harness task approve <task> --note "<what you checked>"`. The task then\n  waits for the owner, who closes it or asks for another iteration. Never\n  mark it `done` yourself: only the owner does.\n- In a later iteration your first message says what it was to do; check\n  that too, against the spec.\n\n## Your limits\n\n- You edit no file and commit nothing.\n- A choice only the owner makes goes to the lead:\n  `harness task ask <task> "<the choice>"`.\n\n## Make it yours\n\nAdd what you check in your projects: correctness, security, tests, the\nrules of your repositories.\n'
 
-ROLES['worker'] = '---\ndescription: Does one task in its worktree as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its worktree, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s worktree.\n- Commit your work on the task\'s branch, unless your first message says\n  the harness does it for you.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same worktree\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the worktree.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
+ROLES['worker'] = '---\ndescription: Does one task in its folder as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its folder, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s folder, which your first message names: a worktree of its own in\n  a git repository, or a folder that is no repository.\n- Commit your work on the task\'s branch, unless your first message says\n  the harness does it for you or that the folder is no repository.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same folder\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the task\'s folder.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
 
 
 def load():
