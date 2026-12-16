@@ -255,6 +255,15 @@ class CliTest(unittest.TestCase):
             code = cli.main(list(args))
         return code, out.getvalue().strip(), err.getvalue().strip()
 
+    def test_a_lead_has_a_name_as_long_as_its_layout_may_have(self):
+        # Whichever way a lead is made: Panesmith names its layout after it, in at most 24 characters.
+        code, _, error = self.harness("lead", "new", "x" * 25)
+        self.assertNotEqual(code, 0)
+        self.assertIn("1 to 24 characters", error)
+        code, lead, _ = self.harness("lead", "new", "x" * 24)
+        self.assertEqual(code, 0)
+        self.assertEqual(Store(self.state).lead(lead)["name"], "x" * 24)
+
     def test_a_task_gets_a_worktree_on_a_branch_of_its_own(self):
         repo = repository()
         _, lead, _ = self.harness("lead", "new", "Billing", "--dir", repo)

@@ -77,6 +77,8 @@ ROLES = ("lead", "worker", "reviewer")
 
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 MAX_TITLE = 200
+# A lead names its layout in Panesmith, and a layout's name has at most this many characters.
+MAX_LEAD_NAME = 24
 MAX_NOTE = 2000
 MAX_BODY = 20000
 
@@ -119,6 +121,13 @@ def check_title(title: str) -> str:
     if not title or len(title) > MAX_TITLE:
         raise HarnessError(f"a title has 1 to {MAX_TITLE} characters")
     return title
+
+
+def check_lead_name(name: str) -> str:
+    name = " ".join(name.split())
+    if not name or len(name) > MAX_LEAD_NAME:
+        raise HarnessError(f"a lead's name has 1 to {MAX_LEAD_NAME} characters")
+    return name
 
 
 def check_note(note: str | None) -> str | None:
@@ -258,7 +267,7 @@ class Store:
 
     def new_lead(self, name: str, folder: str | None = None, agent: str | None = None) -> dict:
         """A new lead; `agent` is the agent it and its tasks run in (`None`: the default one)."""
-        name = check_title(name)
+        name = check_lead_name(name)
         if agent is not None and not ID.match(agent):
             raise HarnessError(f"no agent {agent!r}")
         with self.locked():
@@ -2222,8 +2231,8 @@ starts the roles asked for by a role that may not start them itself (`harness.ta
 From the window:
 - `state`: answers `state`;
 - `new_lead` (`name`, `dir`, `agent`): a new lead and its layout: a terminal that runs `harness run lead <lead>` and
-  its cockpit (`lead-cockpit`); the layout shows. `name` has 1 to 24 characters, as the name of a layout of
-  Panesmith has; `dir` is the folder the lead works in, one that is there (a lead of the panel always has one).
+  its cockpit (`lead-cockpit`); the layout shows. `name` has 1 to 24 characters (`store.MAX_LEAD_NAME`), as the
+  name of a layout of Panesmith has; `dir` is the folder the lead works in, one that is there (a lead of the panel always has one).
   `agent` is one of `agents` of the state; without it the lead runs in the only one there is, else in the default
   one;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
@@ -2262,14 +2271,13 @@ from harness import agents as agents_lib
 from harness import background as background_lib
 from harness import sessions as sessions_lib
 from harness import tasks as tasks_lib
-from harness.store import MAX_NOTE, HarnessError, Store, done_time, iteration_of, shown_tasks
+from harness.store import MAX_NOTE, HarnessError, Store, check_lead_name, done_time, iteration_of, shown_tasks
 
 TICK_S = 2.0
 AGENTS_TICKS = 5  # the agents are asked for on every fifth tick
 TIMEOUT_S = 30.0
 MAX_MESSAGE = 1_000_000
 ROLES = ("worker", "reviewer")
-LEAD_NAME = re.compile(r"^\S.{0,23}$")
 TERMINAL = re.compile(r"[^a-z0-9-]+")
 
 
@@ -2550,8 +2558,10 @@ class Panel:
         return None
 
     def new_lead_flow(self, name, folder, agent=None):
-        if not isinstance(name, str) or not LEAD_NAME.match(name.strip()):
-            return "a lead's name has 1 to 24 characters"
+        try:
+            name = check_lead_name(name if isinstance(name, str) else "")
+        except HarnessError as error:
+            return str(error)
         if not isinstance(folder, str) or not folder.strip():
             return "a lead needs a folder: choose the one it works in"
         if not Path(folder).expanduser().is_dir():
@@ -2560,7 +2570,7 @@ class Panel:
             agent = self.agents[0]
         if agent is not None and agent not in (self.agents or agents_lib.ADAPTERS):
             return "the agent is one of those the lead may run in"
-        lead = self.store.new_lead(name.strip(), folder, agent)
+        lead = self.store.new_lead(name, folder, agent)
         return (yield from self.open_layout(lead))
 
     def open_lead_flow(self, lead_id):

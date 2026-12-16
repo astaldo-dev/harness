@@ -77,6 +77,8 @@ ROLES = ("lead", "worker", "reviewer")
 
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 MAX_TITLE = 200
+# A lead names its layout in Panesmith, and a layout's name has at most this many characters.
+MAX_LEAD_NAME = 24
 MAX_NOTE = 2000
 MAX_BODY = 20000
 
@@ -119,6 +121,13 @@ def check_title(title: str) -> str:
     if not title or len(title) > MAX_TITLE:
         raise HarnessError(f"a title has 1 to {MAX_TITLE} characters")
     return title
+
+
+def check_lead_name(name: str) -> str:
+    name = " ".join(name.split())
+    if not name or len(name) > MAX_LEAD_NAME:
+        raise HarnessError(f"a lead's name has 1 to {MAX_LEAD_NAME} characters")
+    return name
 
 
 def check_note(note: str | None) -> str | None:
@@ -258,7 +267,7 @@ class Store:
 
     def new_lead(self, name: str, folder: str | None = None, agent: str | None = None) -> dict:
         """A new lead; `agent` is the agent it and its tasks run in (`None`: the default one)."""
-        name = check_title(name)
+        name = check_lead_name(name)
         if agent is not None and not ID.match(agent):
             raise HarnessError(f"no agent {agent!r}")
         with self.locked():

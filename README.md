@@ -137,7 +137,7 @@ so each install takes it as it is now, even when `VERSION` is the same.
 - `layouts/harness.json`: the layout it starts with, Control panel: the panel on the left, Notes on the right (3 : 1).
 - `apps/panel`: the control panel: the tasks of all leads by phase (Spec, Working, Review, Done, the done ones within
   the window it sets); it opens a lead's layout. **New lead** asks for the lead's name (up to 24 characters, as
-  it names the lead's layout) and for the folder it works in; the form starts empty each time, so a lead never
+  it names the lead's layout; `harness lead new` has the same limit) and for the folder it works in; the form starts empty each time, so a lead never
   gets the folder of the one made before it.
 - `apps/cockpit`: the cockpit of a lead, with a button that starts the lead again (in a terminal of its layout
   where only a shell waits, else in a new one) or shows it while it runs: its agents graph (the lead's lane, then a box per open task with the sessions
