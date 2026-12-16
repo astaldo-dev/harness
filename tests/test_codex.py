@@ -580,12 +580,12 @@ class PanelAgentsTest(TempCase):
             {"id": "codex", "name": "Codex CLI", "connected": True, "plugin": "added"},
             {"id": "gemini", "name": "Gemini CLI", "connected": True, "plugin": "unsupported"}])
         self.assertEqual(self.state()["agents"], [{"id": "claude", "title": "Claude Code"}, {"id": "codex", "title": "Codex CLI"}])
-        self.panel.handle({"type": "new_lead", "name": "Search", "agent": "codex"})
+        self.panel.handle({"type": "new_lead", "name": "Search", "dir": str(self.base), "agent": "codex"})
         [lead] = self.store.leads()
         self.assertEqual(lead["agent"], "codex")
         self.panel.handle({"panesmith": {"id": self.requests("open-layout")[-1]["id"], "ok": True, "layout": "uid-1"}})
         self.assertEqual(self.state()["leads"][0]["agent"], "Codex CLI")
-        self.panel.handle({"type": "new_lead", "name": "Odd", "agent": "gemini"})
+        self.panel.handle({"type": "new_lead", "name": "Odd", "dir": str(self.base), "agent": "gemini"})
         self.assertIn("the agent is one of", self.sent[-2]["error"])
 
     def test_with_one_agent_a_new_lead_runs_in_it_and_an_older_panesmith_names_none(self):
@@ -594,14 +594,14 @@ class PanelAgentsTest(TempCase):
             {"id": "claude-code", "connected": True, "plugin": "notAdded"},
             {"id": "codex", "connected": True, "plugin": "added"}])
         self.assertEqual(self.state()["agents"], [{"id": "codex", "title": "Codex CLI"}])
-        self.panel.handle({"type": "new_lead", "name": "Search"})
+        self.panel.handle({"type": "new_lead", "name": "Search", "dir": str(self.base)})
         self.assertEqual(self.store.leads()[0]["agent"], "codex")
         self.panel.handle({"panesmith": {"id": self.requests("open-layout")[-1]["id"], "ok": True}})
         for _ in range(panel_main.AGENTS_TICKS):
             self.panel.tick()
         self.answer_agents(ok=False, error="Panesmith answers terminals, show, run, not `agents`")
         self.assertEqual(self.state()["agents"], [])
-        self.panel.handle({"type": "new_lead", "name": "Billing"})
+        self.panel.handle({"type": "new_lead", "name": "Billing", "dir": str(self.base)})
         self.assertIsNone(self.store.leads()[-1]["agent"])
 
 

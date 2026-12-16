@@ -45,6 +45,22 @@ class PanelTest(TempCase):
         self.assertEqual(self.store.lead(lead["id"])["layout"], "uid-1")
         self.assertEqual(self.results()[-1], {"type": "result", "action": "new_lead", "ok": True, "error": None})
 
+    def test_a_new_lead_needs_a_folder_that_is_there_and_a_name_a_layout_can_have(self):
+        for message, error in (
+            ({"name": "Billing"}, "needs a folder"),
+            ({"name": "Billing", "dir": None}, "needs a folder"),
+            ({"name": "Billing", "dir": "  "}, "needs a folder"),
+            ({"name": "Billing", "dir": str(self.base / "gone")}, "is not there"),
+            ({"name": "x" * 25, "dir": str(self.base)}, "1 to 24 characters"),
+        ):
+            self.panel.handle({"type": "new_lead", **message})
+            self.assertIn(error, self.results()[-1]["error"])
+        self.assertEqual(self.store.leads(), [])
+        self.assertFalse(any("panesmith" in m for m in self.sent))
+        # The longest name is the longest a layout of Panesmith has.
+        self.panel.handle({"type": "new_lead", "name": "x" * 24, "dir": str(self.base)})
+        self.assertEqual(self.request()["name"], "x" * 24)
+
     def test_opening_a_lead_shows_its_layout_or_opens_it_again(self):
         lead = self.store.new_lead("Billing")
         self.store.set_lead_layout(lead["id"], "uid-1")
@@ -67,8 +83,8 @@ class PanelTest(TempCase):
         self.assertEqual(self.sent[-1], {"type": "error", "error": "invalid window message"})
 
     def test_one_action_at_a_time_and_panesmith_that_does_not_answer(self):
-        self.panel.handle({"type": "new_lead", "name": "A"})
-        self.panel.handle({"type": "new_lead", "name": "B"})
+        self.panel.handle({"type": "new_lead", "name": "A", "dir": str(self.base)})
+        self.panel.handle({"type": "new_lead", "name": "B", "dir": str(self.base)})
         self.assertEqual(self.results()[-1]["error"], "another action is still running")
         self.panel.clock = lambda: 1000.0
         self.panel.check_timeout()
