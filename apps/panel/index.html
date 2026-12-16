@@ -202,8 +202,8 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
     <input id="lead-name" maxlength="24" placeholder="Name of the lead" aria-label="Name of the lead" required>
     <select id="lead-agent" aria-label="Agent of the lead" title="The agent the lead and its tasks run in" hidden></select>
     <button type="button" id="lead-folder">Folder…</button>
-    <span class="folder" id="lead-folder-path">no folder</span>
-    <button type="submit" class="primary">Create</button>
+    <span class="folder" id="lead-folder-path">choose its folder</span>
+    <button type="submit" class="primary" id="lead-create" disabled>Create</button>
     <button type="button" id="lead-cancel">Cancel</button>
   </form>
   <div id="leads"></div>
@@ -581,27 +581,38 @@ $('remove-lead').addEventListener('submit', (event) => {
   send({ type: 'remove_lead', lead: removing, tasks: choice ? choice.value : 'keep' })
 })
 
+// The form of a new lead starts empty each time it opens: a lead has the folder chosen for it, never the one of the
+// lead made before it, and there is no Create until one is chosen.
+function leadFolder(path) {
+  folder = path
+  $('lead-folder-path').textContent = path || 'choose its folder'
+  $('lead-folder-path').title = path || ''
+  $('lead-create').disabled = !path
+}
+function closeLeadForm() {
+  $('new-lead').hidden = true
+  $('lead-name').value = ''
+  leadFolder(null)
+}
 $('new-lead-button').addEventListener('click', () => {
+  closeLeadForm()
   $('new-lead').hidden = false
   $('lead-name').focus()
 })
-$('lead-cancel').addEventListener('click', () => { $('new-lead').hidden = true })
+$('lead-cancel').addEventListener('click', closeLeadForm)
 $('lead-folder').addEventListener('click', () => {
   Promise.resolve(panesmith.pickFolder()).then((path) => {
-    if (typeof path === 'string' && path) {
-      folder = path
-      $('lead-folder-path').textContent = path
-    }
+    // A dialog closed without a folder leaves what was chosen; one answered after the form closed is for nothing.
+    if (typeof path === 'string' && path && !$('new-lead').hidden) leadFolder(path)
   }).catch((error) => showError(`No folder: ${(error && error.message) || error}`))
 })
 $('new-lead').addEventListener('submit', (event) => {
   event.preventDefault()
   const name = $('lead-name').value.trim()
-  if (!name) return
+  if (!name || !folder) return
   const agent = $('lead-agent').hidden ? null : $('lead-agent').value || null
   send({ type: 'new_lead', name, dir: folder, agent })
-  $('new-lead').hidden = true
-  $('lead-name').value = ''
+  closeLeadForm()
 })
 
 panesmith.backend.onMessage((message) => {
