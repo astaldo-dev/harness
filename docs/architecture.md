@@ -324,3 +324,15 @@ Notes, a window of its own, is the board of the owner's notes for the leads;
 it shows the resolved ones too until the owner hides them. The layout the
 harness starts with (`layouts/harness.json`, Control panel) has the panel on
 the left and Notes on the right, three to one.
+
+Each window's backend runs as long as its window and builds its state
+anew every 2 s, counted from the end of the last one. What it reads costs
+the same however long the user has worked with the agents: Claude Code
+keeps every session it ever had in `~/.claude/projects/<project>/`, so the
+transcript of a session is looked up in an index of those folders
+(`sessions.Transcripts`) that lists a folder again only when its time
+changed, and looks at them at most once a second; whether a lead goes on
+in its session asks it for a fresh answer. Only the cockpit reads the
+subagents and workflows of a session; the control panel and Notes do not
+show them and do not read them. `ps` is asked only when a running session
+is to be matched to a terminal.

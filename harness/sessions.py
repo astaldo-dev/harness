@@ -29,6 +29,7 @@ subagent runs while its session runs and its last such line is `task_started` (C
 
 from __future__ import annotations
 
+import bisect
 import fcntl
 import glob
 import json
@@ -39,6 +40,8 @@ import time
 from pathlib import Path
 
 ACTIVE_S = 120  # a subagent whose transcript did not change for longer has ended
+FRESH_S = 1.0  # how long the index of the transcripts goes without looking at the folders again
+RACY_NS = 2_000_000_000  # a folder changed this recently is listed again: its time may not show a change just after
 HEAD_BYTES = 4096  # where the first line of a rollout names its session, before the long texts it carries
 SESSION_OF = re.compile(rb'"session_id"\s*:\s*"([^"]*)"')
 TURNS = {"task_started": True, "task_complete": False, "turn_aborted": False}  # the event of a turn -> it works
@@ -126,6 +129,22 @@ def parents():
     return table
 
 
+class Shells:
+    """Which of the terminals (`[{"id", "shell"}]`, as Panesmith tells them) a process runs in. It asks `ps` for the
+    processes once, and only when it is asked of a process while a terminal has a shell."""
+
+    def __init__(self, terminals):
+        self.shells = [(item.get("id"), item.get("shell")) for item in terminals if type(item.get("shell")) is int]
+        self.table = None
+
+    def terminal_of(self, pid):
+        if not self.shells or type(pid) is not int:
+            return None
+        if self.table is None:
+            self.table = parents()
+        return next((terminal for terminal, shell in self.shells if under(pid, shell, self.table)), None)
+
+
 def under(pid, ancestor, table):
     """`pid` is `ancestor` or runs under it."""
     seen = set()
@@ -155,16 +174,89 @@ def session_state(entry):
     return STATES.get(entry.get("status"), "idle"), None
 
 
-def transcript(session):
-    """The transcript of a session, or `None` before Claude Code wrote it."""
-    found = sorted(glob.glob(str(claude_dir() / "projects" / "*" / f"{glob.escape(session)}.jsonl")))
-    return Path(found[0]) if found else None
+class Transcripts:
+    """Where Claude Code keeps the transcript of each session, `<claude>/projects/<project>/<session>.jsonl`, as an
+    index. Looking one up by listing the projects costs as much as all the sessions the user ever had, and the windows
+    look up every session of their tasks every few seconds; the index lists a project again only when its folder
+    changed (a transcript came or went), and looks at the folders at most once in `FRESH_S` seconds, unless asked for
+    a `fresh` answer. A folder whose time is within `RACY_NS` of now is listed anyway: the clock of a file system is
+    coarse, and a transcript written just after the folder was listed may leave its time as it was."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.root = None
+        self.checked = None  # when the folders were last looked at
+        self.projects = {}  # project folder -> (its mtime_ns, {session id: transcript})
+        self.ids = []  # every (session id, transcript), sorted
+
+    def refresh(self, fresh=False):
+        root = claude_dir() / "projects"
+        now = self.clock()
+        if not fresh and root == self.root and self.checked is not None and now - self.checked < FRESH_S:
+            return
+        racy = time.time_ns() - RACY_NS
+        projects = {}
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            try:
+                if not entry.is_dir():
+                    continue
+                stamp = entry.stat().st_mtime_ns
+            except OSError:
+                continue
+            known = self.projects.get(entry.path) if root == self.root else None
+            kept = known is not None and known[0] == stamp and stamp < racy
+            projects[entry.path] = known if kept else (stamp, self.listed(entry.path))
+        if root != self.root or projects != self.projects:
+            self.ids = sorted((session, path) for folder in projects.values() for session, path in folder[1].items())
+        self.root, self.checked, self.projects = root, now, projects
+
+    @staticmethod
+    def listed(folder):
+        found = {}
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".jsonl"):
+                        found[entry.name[:-len(".jsonl")]] = Path(entry.path)
+        except OSError:
+            pass
+        return found
+
+    def starting(self, prefix, fresh=False):
+        """The transcripts of the sessions whose id starts with `prefix`."""
+        self.refresh(fresh)
+        found = []
+        for index in range(bisect.bisect_left(self.ids, (prefix,)), len(self.ids)):
+            session, path = self.ids[index]
+            if not session.startswith(prefix):
+                break
+            found.append((session, path))
+        return found
+
+    def of(self, session, fresh=False):
+        found = sorted(path for name, path in self.starting(session, fresh) if name == session)
+        return found[0] if found else None
+
+    def of_short(self, short):
+        found = sorted(path for _, path in self.starting(short))
+        return found[0] if found else None
+
+
+TRANSCRIPTS = Transcripts()
+
+
+def transcript(session, fresh=False):
+    """The transcript of a session, or `None` before Claude Code wrote it; `fresh`, as the folders are now."""
+    return TRANSCRIPTS.of(session, fresh) if session else None
 
 
 def transcript_of(short):
     """The transcript of the session whose id starts with `short`."""
-    found = sorted(glob.glob(str(claude_dir() / "projects" / "*" / f"{glob.escape(short)}*.jsonl")))
-    return Path(found[0]) if found else None
+    return TRANSCRIPTS.of_short(short) if short else None
 
 
 def agent_id(path):
@@ -311,7 +403,7 @@ class Sessions:
         self.threads = Threads()
         self.shown = set()  # the sessions of Codex CLI shown since `forget`
 
-    def background(self, recorded, live):
+    def background(self, recorded, live, agents=True):
         """A background session `{"role", "agent", "session": short id}`: live while the registry has it, else
         working while its transcript changes, else ended."""
         short = recorded.get("session")
@@ -329,19 +421,20 @@ class Sessions:
             waiting = None
         return {"id": session_id, "name": None, "cwd": None, "role": recorded.get("role"), "pid": None,
                 "short": short, "background": True, "state": state, "waiting": waiting,
-                "agents": self.agents(session_id, state)}
+                "agents": self.agents(session_id, state) if agents else []}
 
-    def session(self, recorded, live):
+    def session(self, recorded, live, agents=True):
         """The session of a recorded role: `{"role", "agent", "pid"}` in a terminal, or `{"role", "agent",
-        "session"}` in the background; `None` when none was seen for it yet."""
+        "session"}` in the background; `None` when none was seen for it yet. Its subagents and workflows only with
+        `agents` (the cockpit shows them; the panel and Notes do not, and need not read them)."""
         if not isinstance(recorded, dict):
             return None
         if recorded.get("agent") == "codex":
-            return self.supervised(recorded)
+            return self.supervised(recorded, agents)
         if recorded.get("agent") != "claude":
             return None
         if recorded.get("background"):
-            return self.background(recorded, live)
+            return self.background(recorded, live, agents)
         pid = recorded.get("pid")
         entry = live.get(pid)
         if entry is not None:
@@ -354,9 +447,9 @@ class Sessions:
         else:
             return None
         return {**seen, "role": recorded.get("role"), "pid": pid, "state": state, "waiting": waiting,
-                "agents": self.agents(seen["id"], state)}
+                "agents": self.agents(seen["id"], state) if agents else []}
 
-    def supervised(self, recorded):
+    def supervised(self, recorded, agents=True):
         """The session of a role the harness runs itself (Codex CLI): `{"role", "agent", "pid", "mark"}` and what its
         hooks noted. In the background it shows from its start, `working` until it ends; in a terminal while it runs,
         and `ended` after for one seen running. Its subagents are the threads Codex keeps of its session (`Threads`)."""
@@ -365,7 +458,7 @@ class Sessions:
         running = held(recorded.get("mark"))
         seen = {"id": session or f"codex-{pid}", "name": None, "cwd": None, "role": recorded.get("role"),
                 "waiting": None, "agents": []}
-        if session is not None:
+        if session is not None and agents:
             self.shown.add(session)
             seen["agents"] = self.threads.agents(session, recorded.get("transcript"), running)
         if recorded.get("background"):

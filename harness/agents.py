@@ -233,7 +233,7 @@ class Claude(Agent):
 
     def keeps(self, recorded: dict, session: str) -> bool:
         """Claude Code keeps a session as its transcript, written once the session has something to say."""
-        return sessions.transcript(session) is not None
+        return sessions.transcript(session, fresh=True) is not None
 
     def resume(self, role: str, session: str, prompt: str | None, roots=()) -> list[str]:
         """Goes on in session `session`, which keeps its id. The role is named again: its text is read when the

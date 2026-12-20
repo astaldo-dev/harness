@@ -141,11 +141,7 @@ class Cockpit:
             return {"lead": None, "session": None, "tasks": [], "error": "This window shows no lead."}
         lead = self.store.lead(self.lead)
         live = sessions_lib.registry()
-        table = sessions_lib.parents()
-        shells = [(item.get("id"), item.get("shell")) for item in terminals if type(item.get("shell")) is int]
-
-        def terminal_of(pid):
-            return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
+        terminal_of = sessions_lib.Shells(terminals).terminal_of
 
         def with_terminal(session):
             if session is not None:

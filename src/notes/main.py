@@ -73,18 +73,17 @@ class Notes:
     def leads(self, terminals):
         """Each lead with whether it runs and the terminal it runs in, as the panel and the cockpit see it."""
         live = sessions_lib.registry()
-        table = sessions_lib.parents()
-        shells = [(item.get("id"), item.get("shell")) for item in terminals if type(item.get("shell")) is int]
+        terminal_of = sessions_lib.Shells(terminals).terminal_of
         found, pids = [], set()
         for lead in self.store.leads():
             recorded = lead.get("session")
             if isinstance(recorded, dict):
                 pids.add(recorded.get("pid"))
-            session = self.sessions.session(recorded, live)
+            session = self.sessions.session(recorded, live, agents=False)
             running = session is not None and session["state"] != "ended"
             terminal = None
             if running and type(session.get("pid")) is int:
-                terminal = next((t for t, shell in shells if sessions_lib.under(session["pid"], shell, table)), None)
+                terminal = terminal_of(session["pid"])
             found.append({"id": lead["id"], "name": lead.get("name"), "dir": lead.get("dir"),
                           "layout": lead.get("layout"), "running": running, "terminal": terminal})
         self.sessions.forget(pids)
