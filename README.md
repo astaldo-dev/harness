@@ -54,6 +54,14 @@ column (or `harness settings done-days <n|all>`) sets how long, for the
 panel and every cockpit. Tasks are never deleted: `harness status` and
 `harness task list` show all of them.
 
+A click on a task in the control panel shows the layout of its lead, with
+the lead's terminal and cockpit; **Leads** in its head opens or removes a
+lead. Under the columns, **Events** says what happened in the last 30
+minutes: what failed (a task whose lead was removed has no layout to show,
+Panesmith did not answer) and what changed on the tasks (a task moved on,
+its reviewer approved it, it asks you, a worker or a reviewer started or
+ended).
+
 ```
 harness lead new "Billing" --dir ~/code/billing
 harness task new "Retry failed charges" --lead <lead> --repo ~/code/billing
@@ -136,7 +144,8 @@ so each install takes it as it is now, even when `VERSION` is the same.
 - `panesmith-harness.json`: what Panesmith installs: the apps and the layout.
 - `layouts/harness.json`: the layout it starts with, Control panel: the panel on the left, Notes on the right (3 : 1).
 - `apps/panel`: the control panel: the tasks of all leads by phase (Spec, Working, Review, Done, the done ones within
-  the window it sets); it opens a lead's layout. **New lead** asks for the lead's name (up to 24 characters, as
+  the window it sets); a click on a task opens its lead's layout, **Leads** opens or removes a lead, and **Events**
+  says what failed and what changed in the last 30 minutes. **New lead** asks for the lead's name (up to 24 characters, as
   it names the lead's layout; `harness lead new` has the same limit) and for the folder it works in; the form starts empty each time, so a lead never
   gets the folder of the one made before it.
 - `apps/cockpit`: the cockpit of a lead, with a button that starts the lead again (in a terminal of its layout

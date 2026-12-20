@@ -315,8 +315,15 @@ by phase in four columns (`Spec`, `Working`, `Delivery`, `Done`, the latest
 done first); a card in `Delivery` says whether its reviewer still checks it
 or approved it, and an approved one offers `Done` (`task_done`) and
 `Another iteration` (`task_iterate` with what to do, which starts the
-worker as `phase working --note` does) and opens a lead's layout: its terminal, where the owner talks to
-the lead (`harness run lead`), and its cockpit: its agents, files and git.
+worker as `phase working --note` does). A click on a card (`open_task`)
+shows the layout of the task's lead, or opens it anew when it was closed;
+**Leads** in the head opens one (`open_lead`) or removes it. A lead's layout
+is its terminal, where the owner talks to the lead (`harness run lead`),
+and its cockpit: its agents, files and git. Under the columns, Events shows
+what the backend noted in the last 30 minutes (`Events` in
+`src/panel/main.py`): every action that failed, also a task whose lead was
+removed and so has no layout, and what changed between two states of the
+tasks and leads. They live as long as the window's backend.
 A new task's folder is in Files at once and its `spec.md` opens there.
 The cockpit shows its lead's done tasks within the window too, muted and
 without sessions; their folders are not in Files.

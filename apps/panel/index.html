@@ -133,11 +133,17 @@ header .spacer { flex: 1; }
 #new-lead select[hidden] { display: none; }
 .lead .agent { color: var(--muted); font-size: 12px; }
 #new-lead .folder { color: var(--muted); font-family: var(--mono); font-size: 12px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#leads { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 12px; }
-.lead { display: inline-flex; align-items: center; gap: 8px; padding: 3px 4px 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
-.lead button { border-radius: 999px; padding: 1px 10px; font-size: 12px; }
+header { position: relative; }
+#leads-menu { position: absolute; right: 16px; top: calc(100% - 4px); z-index: 5; width: min(340px, calc(100% - 32px)); max-height: 60vh; overflow: auto; display: grid; gap: 2px; padding: 6px; background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 8px 24px rgba(0, 0, 0, .14); }
+#leads-menu[hidden] { display: none; }
+.lead { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; }
+.lead:hover { background: var(--inset); }
+.lead .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lead .sub { display: block; color: var(--faint); font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lead button { padding: 1px 9px; font-size: 12px; }
 .lead button.remove { padding: 1px 7px; color: var(--muted); background: transparent; border-color: transparent; }
 .lead button.remove:hover { color: var(--blocked); border-color: var(--line-strong); }
+#leads-menu .empty { padding: 6px; }
 #remove-lead { display: grid; gap: 8px; margin: 0 16px 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); }
 #remove-lead[hidden] { display: none; }
 #remove-lead .what { font-weight: 600; overflow-wrap: anywhere; }
@@ -160,7 +166,13 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
 .card .when { color: var(--done); font-family: var(--mono); font-size: 11px; }
 .column .cards { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 10px 10px; }
 .empty { color: var(--faint); font-size: 13px; padding: 4px 2px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 6px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 6px; cursor: pointer; transition: border-color .12s; }
+.card:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.card .head { display: flex; gap: 8px; align-items: baseline; }
+.card .go { margin-left: auto; flex: none; color: var(--faint); font-family: var(--mono); font-size: 11px; opacity: 0; transition: opacity .12s; }
+.card:hover .go, .card:focus-visible .go { opacity: 1; }
+.card .orphan { color: var(--blocked); }
 .card.owner { border-color: color-mix(in srgb, var(--blocked) 55%, var(--line)); }
 .card .title { font-weight: 600; overflow-wrap: anywhere; }
 .card .meta { color: var(--faint); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
@@ -185,8 +197,24 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
 .state.waiting { --tone: var(--blocked); }
 .card .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .card .actions button { font-size: 12px; padding: 2px 10px; }
+#events { flex: none; height: 180px; display: flex; flex-direction: column; margin: 0 16px 16px; background: var(--inset); border: 1px solid var(--line); border-radius: var(--radius-panel); }
+#events h2 { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 12px 4px; font: 500 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+#events h2 .window-of { letter-spacing: 0; text-transform: none; font-weight: 400; color: var(--faint); }
+#events h2 .spacer { flex: 1; }
+#events-clear { font: 400 11px/16px var(--mono); padding: 1px 8px; }
+#events-log { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 2px 6px 8px; }
+.event { display: grid; grid-template-columns: 44px 8px minmax(0, 1fr); gap: 8px; align-items: baseline; padding: 3px 6px; font-size: 13px; }
+.event time { color: var(--faint); font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+.event .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); align-self: center; }
+.event.error .dot, .event.ask .dot { background: var(--blocked); }
+.event.error .text { color: var(--blocked); }
+.event.good .dot { background: var(--ready); }
+.event.info .dot { background: var(--accent); }
+.event .text { overflow-wrap: anywhere; white-space: pre-wrap; }
+.event .detail { display: block; color: var(--faint); font-family: var(--mono); font-size: 11px; }
 @media (max-width: 1100px) { #board { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); } }
 @media (max-width: 760px) { #board { grid-template-columns: 1fr; grid-auto-rows: auto; } }
+@media (max-height: 520px) { #events { height: 120px; } }
 </style>
 </head>
 <body>
@@ -196,7 +224,9 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
     <h1>Control panel</h1>
     <span class="count" id="count"></span>
     <span class="spacer"></span>
+    <button type="button" id="leads-button" aria-expanded="false" aria-controls="leads-menu">Leads</button>
     <button type="button" class="primary" id="new-lead-button">New lead</button>
+    <div id="leads-menu" role="menu" hidden></div>
   </header>
   <form id="new-lead" hidden>
     <input id="lead-name" maxlength="24" placeholder="Name of the lead" aria-label="Name of the lead" required>
@@ -206,7 +236,6 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
     <button type="submit" class="primary" id="lead-create" disabled>Create</button>
     <button type="button" id="lead-cancel">Cancel</button>
   </form>
-  <div id="leads"></div>
   <form id="remove-lead" hidden>
     <div class="what" id="remove-lead-what"></div>
     <fieldset>
@@ -220,6 +249,10 @@ button.danger { background: var(--blocked); color: var(--bg); border-color: tran
     </div>
   </form>
   <main id="board"></main>
+  <section id="events" aria-label="Events">
+    <h2>Events <span class="window-of">last 30 min</span><span class="spacer"></span><button type="button" id="events-clear">Clear</button></h2>
+    <div id="events-log" aria-live="polite"></div>
+  </section>
 </div>
 
 <script id="model">
@@ -318,6 +351,35 @@ function agentChoice(state) {
   return { choose: agents.length > 1, agents }
 }
 
+// The events of the state, the latest first: `[{ at, level, text, detail }]`, without what is not one.
+const EVENT_LEVELS = ['error', 'ask', 'good', 'info', '']
+function eventsOf(state) {
+  const events = state && Array.isArray(state.events) ? state.events : []
+  return events.filter((e) => e && typeof e.text === 'string' && e.text && typeof e.at === 'number')
+    .map((e) => ({ at: e.at, level: EVENT_LEVELS.includes(e.level) ? e.level : '', text: e.text,
+      detail: typeof e.detail === 'string' && e.detail ? e.detail : null }))
+}
+
+// When an event was, as the clock of the day shows it: `09:05`.
+function eventClock(at) {
+  const date = new Date(at)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+// What a click on a task's card does: shows the layout of its lead. The hint names the lead, or says it has none.
+function cardOpens(task) {
+  if (!task || !task.lead) return { hint: 'no lead', title: 'This task has no lead, so it has no layout to show' }
+  const lead = task.lead_name || task.lead
+  return { hint: `${lead} ↗`, title: `Show the layout of ${lead}` }
+}
+
+// A lead in the menu of leads: its folder and how many tasks it has.
+function leadLine(lead) {
+  const n = Number.isInteger(lead && lead.tasks) && lead.tasks > 0 ? lead.tasks : 0
+  const tasks = n === 0 ? 'no tasks' : n === 1 ? '1 task' : `${n} tasks`
+  return [lead && lead.dir, tasks].filter(Boolean).join(' · ')
+}
+
 function removalText(removal) {
   const tasks = removal.tasks === 1 ? '1 task' : `${removal.tasks} tasks`
   return removal.tasks ? `${tasks}, ${removal.open} not done` : 'no tasks'
@@ -354,8 +416,15 @@ function card(task) {
   const delivery = deliveryOf(task)
   const node = el('div', `card${delivery && delivery.waits ? ' approved' : task.needs_owner ? ' owner' : ''}`)
   node.dataset.task = task.id
-  node.append(el('div', 'title', task.title))
-  const meta = el('div', 'meta', [task.id, task.lead_name, task.branch].filter(Boolean).join(' · '))
+  const opens = cardOpens(task)
+  node.tabIndex = 0
+  node.setAttribute('role', 'button')
+  node.title = opens.title
+  const head = el('div', 'head')
+  head.append(el('div', 'title', task.title), el('span', 'go', opens.hint))
+  node.append(head)
+  const meta = el('div', 'meta', [task.id, task.lead ? (task.lead_name || task.lead) : null, task.branch].filter(Boolean).join(' · '))
+  if (!task.lead) meta.append(' · ', el('span', 'orphan', 'no lead'))
   const iteration = iterationLabel(task)
   if (iteration) meta.append(' · ', el('span', 'iteration', iteration))
   node.append(meta)
@@ -388,6 +457,18 @@ function card(task) {
     }
     node.append(actions)
   }
+  // A click anywhere on the card but its buttons and its form shows the layout of the task's lead.
+  const open = (event) => {
+    if (event.target.closest('button, form, textarea, input, select, a')) return
+    send({ type: 'open_task', task: task.id })
+  }
+  node.addEventListener('click', open)
+  node.addEventListener('keydown', (event) => {
+    if ((event.key === 'Enter' || event.key === ' ') && event.target === node) {
+      event.preventDefault()
+      open(event)
+    }
+  })
   return node
 }
 
@@ -453,7 +534,6 @@ function render() {
   const focused = document.activeElement === text
   const [from, to] = [text.selectionStart, text.selectionEnd]
   if (iterating && !actionsOf((current.tasks || []).find((t) => t.id === iterating.task)).length) iterating = null
-  showError(current.error)
   const board = boardOf(current)
   $('count').textContent = `${board.open} open · ${board.done} done`
   const leads = Array.isArray(current.leads) ? current.leads : []
@@ -469,23 +549,34 @@ function render() {
     }))
     if (choice.agents.some((a) => a.id === chosen)) select.value = chosen
   }
-  $('leads').replaceChildren(...leads.map((lead) => {
-    const chip = el('span', 'lead')
-    chip.append(el('span', null, lead.name))
-    if (choice.choose && typeof lead.agent === 'string' && lead.agent) chip.append(el('span', 'agent', lead.agent))
+  $('leads-button').textContent = `Leads · ${leads.length}`
+  $('leads-menu').replaceChildren(...(leads.length ? leads.map((lead) => {
+    const row = el('div', 'lead')
+    const name = el('span', 'name', lead.name)
+    const line = leadLine(lead)
+    const sub = el('span', 'sub', choice.choose && typeof lead.agent === 'string' && lead.agent ? `${lead.agent} · ${line}` : line)
+    sub.title = line
+    name.append(sub)
     const open = el('button', null, 'Open')
     open.type = 'button'
+    open.setAttribute('role', 'menuitem')
     open.title = lead.dir ? `${lead.name} in ${lead.dir}` : lead.name
-    open.addEventListener('click', () => send({ type: 'open_lead', lead: lead.id }))
-    chip.append(open)
+    open.addEventListener('click', () => {
+      closeLeadsMenu()
+      send({ type: 'open_lead', lead: lead.id })
+    })
     const remove = el('button', 'remove', '×')
     remove.type = 'button'
     remove.title = 'Remove lead'
     remove.setAttribute('aria-label', `Remove lead ${lead.name}`)
-    remove.addEventListener('click', () => openRemoval(lead.id))
-    chip.append(remove)
-    return chip
-  }))
+    remove.addEventListener('click', () => {
+      closeLeadsMenu()
+      openRemoval(lead.id)
+    })
+    row.append(name, open, remove)
+    return row
+  }) : [el('div', 'empty', 'No lead yet: New lead makes one.')]))
+  renderEvents()
   renderRemoval()
   $('board').replaceChildren(...board.columns.map((column) => {
     const node = el('section', 'column')
@@ -505,6 +596,41 @@ function render() {
     text.setSelectionRange(from, to)
   }
 }
+
+function renderEvents() {
+  const events = eventsOf(current)
+  $('events-clear').disabled = !events.length
+  $('events-log').replaceChildren(...(events.length ? events.map((event) => {
+    const row = el('div', `event${event.level ? ` ${event.level}` : ''}`)
+    const time = el('time', null, eventClock(event.at))
+    time.dateTime = new Date(event.at).toISOString()
+    time.title = new Date(event.at).toLocaleString()
+    const text = el('span', 'text', event.text)
+    if (event.detail) text.append(el('span', 'detail', event.detail))
+    row.append(time, el('span', 'dot'), text)
+    return row
+  }) : [el('div', 'empty', 'Nothing happened in the last 30 minutes.')]))
+}
+
+function closeLeadsMenu() {
+  $('leads-menu').hidden = true
+  $('leads-button').setAttribute('aria-expanded', 'false')
+}
+$('leads-button').addEventListener('click', () => {
+  const open = $('leads-menu').hidden
+  $('leads-menu').hidden = !open
+  $('leads-button').setAttribute('aria-expanded', String(open))
+})
+document.addEventListener('click', (event) => {
+  if (!$('leads-menu').hidden && !event.target.closest('#leads-menu, #leads-button')) closeLeadsMenu()
+})
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !$('leads-menu').hidden) {
+    closeLeadsMenu()
+    $('leads-button').focus()
+  }
+})
+$('events-clear').addEventListener('click', () => send({ type: 'clear_events' }))
 
 // The window of done tasks, in the head of the Done column: one select, kept between renders.
 const doneDays = el('select')
@@ -635,8 +761,10 @@ panesmith.backend.onMessage((message) => {
         removalError(message.error)
         renderRemoval()
       }
-    } else if (!message.ok) showError(message.error)
+    }
+    // What failed is in the events: the backend adds it there and sends the state.
   } else if (message.type === 'error') {
+    // Said also when no state can carry it (the tasks are too many to show).
     showError(message.error)
   }
 })

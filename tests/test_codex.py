@@ -602,7 +602,8 @@ class PanelAgentsTest(TempCase):
         self.answer_agents(ok=False, error="Panesmith answers terminals, show, run, not `agents`")
         self.assertEqual(self.state()["agents"], [])
         self.panel.handle({"type": "new_lead", "name": "Billing", "dir": str(self.base)})
-        self.assertIsNone(self.store.leads()[-1]["agent"])
+        # By its name: two leads made in the same millisecond have no order.
+        self.assertIsNone(next(lead for lead in self.store.leads() if lead["name"] == "Billing")["agent"])
 
 
 if __name__ == "__main__":

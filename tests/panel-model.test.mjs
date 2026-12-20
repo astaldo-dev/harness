@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/panel/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, agentChoice, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote }`, model)
+vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, agentChoice, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote, eventsOf, eventClock, cardOpens, leadLine }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
@@ -109,4 +109,32 @@ test('the owner chooses the agent of a new lead only among more than one', () =>
   assert.deepEqual(choice([{ id: 'codex', title: 'Codex CLI' }]), { choose: false, agents: [{ id: 'codex', title: 'Codex CLI' }] })
   assert.deepEqual(choice([{ id: 'claude', title: 'Claude Code' }, { id: 'codex' }, { title: 'no id' }]),
     { choose: true, agents: [{ id: 'claude', title: 'Claude Code' }, { id: 'codex', title: 'codex' }] })
+})
+
+test('the events come the latest first, each with its level, and what is no event is left out', () => {
+  const state = { events: [
+    { at: 2000, level: 'error', text: 'Open task: no task task-9' },
+    { at: 1000, level: 'weird', text: 'Retry went to Working.', detail: '' },
+    { at: 500, level: 'info', text: '' },
+    { level: 'info', text: 'no time' },
+    null,
+  ] }
+  assert.deepEqual(plain(model.api.eventsOf(state)), [
+    { at: 2000, level: 'error', text: 'Open task: no task task-9', detail: null },
+    { at: 1000, level: '', text: 'Retry went to Working.', detail: null },
+  ])
+  assert.deepEqual(plain(model.api.eventsOf({})), [])
+  assert.equal(model.api.eventClock(new Date(2026, 11, 20, 9, 5).getTime()), '09:05')
+})
+
+test('a card shows the layout of its lead, and says when it has none', () => {
+  assert.deepEqual(plain(model.api.cardOpens({ lead: 'lead-1', lead_name: 'Billing' })), { hint: 'Billing ↗', title: 'Show the layout of Billing' })
+  assert.deepEqual(plain(model.api.cardOpens({ lead: 'lead-1' })), { hint: 'lead-1 ↗', title: 'Show the layout of lead-1' })
+  assert.equal(model.api.cardOpens({ lead: null }).hint, 'no lead')
+})
+
+test('a lead in the menu of leads says its folder and how many tasks it has', () => {
+  assert.equal(model.api.leadLine({ dir: '~/code/billing', tasks: 3 }), '~/code/billing · 3 tasks')
+  assert.equal(model.api.leadLine({ dir: '~/code/site', tasks: 0 }), '~/code/site · no tasks')
+  assert.equal(model.api.leadLine({ tasks: 1 }), '1 task')
 })
