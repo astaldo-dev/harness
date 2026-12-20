@@ -148,12 +148,7 @@ class Panel:
 
     def build(self):
         live = sessions_lib.registry()
-        table = sessions_lib.parents()
-        shells = [(item.get("id"), item.get("shell")) for item in self.terminals if type(item.get("shell")) is int]
-
-        def terminal_of(pid):
-            return next((terminal for terminal, shell in shells if sessions_lib.under(pid, shell, table)), None)
-
+        terminal_of = sessions_lib.Shells(self.terminals).terminal_of
         status = self.store.status()
         settings = self.store.settings()
         names = {lead["id"]: lead["name"] for lead in status["leads"]}
@@ -163,7 +158,7 @@ class Panel:
             recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
             roles = {}
             for role in ROLES:
-                session = self.sessions.session(recorded.get(role), live)
+                session = self.sessions.session(recorded.get(role), live, agents=False)
                 if isinstance(recorded.get(role), dict):
                     pids.add(recorded[role].get("pid"))
                 if session is not None:
