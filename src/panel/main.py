@@ -14,6 +14,9 @@ From the window:
   `agent` is one of `agents` of the state; without it the lead runs in the only one there is, else in the default
   one;
 - `open_lead` (`lead`): shows the lead's layout, or opens it anew when it is gone;
+- `open_task` (`task`): the same for the lead of the task; a task whose lead was removed has no layout, which the
+  events say;
+- `clear_events`: forgets the events;
 - `remove_lead` (`lead`, `tasks`: `keep` or `delete`): removes the lead (`Store.remove_lead`); its layout stays;
 - the workers and reviewers work in the background and start by themselves when their task moves on
   (`harness.background`): the owner talks to the lead, and answers here only a task its reviewer approved;
@@ -28,7 +31,12 @@ From the window:
 To the window: `state` (`agents`: the agents a new lead may run in, each `id` and `title`; `leads`, each with its
 `agent` and with `tasks` and `open`: how many tasks it has and how many of them are not done,
 all of them, also the done ones outside the window; `tasks`: the tasks not done and the done ones within the window, a done one with its
-`done_at`, each with its `iteration` and `approved` (its reviewer approved it, it waits for the owner); `settings`: `done_days`; `error`), `result` (`action`, `ok`, `error`), `error` (`error`).
+`done_at`, each with its `iteration` and `approved` (its reviewer approved it, it waits for the owner); `settings`: `done_days`; `error`;
+`events`: what happened in the last `EVENTS_S` seconds, the latest first), `result` (`action`, `ok`, `error`), `error` (`error`).
+
+The events (`Events`) are what the owner had nowhere else to see: every action that failed and every `error`, and
+what changed on the tasks and leads between two states (a task moved on, its reviewer approved it, it asks the owner,
+a role started or ended, a lead came or went). They live in the window's backend: a new one starts without them.
 
 Panesmith hears `{"panesmith": {"id", "op", ...}}` (`terminals`, `agents`, `layouts`, `open-layout`, `show-layout`,
 `run`, `show`) and answers `{"panesmith": {"id", "ok", ...}}` on stdin. One action runs at a time: a flow is a generator
@@ -54,6 +62,12 @@ from harness.store import MAX_NOTE, HarnessError, Store, check_lead_name, done_t
 TICK_S = 2.0
 AGENTS_TICKS = 5  # the agents are asked for on every fifth tick
 TIMEOUT_S = 30.0
+EVENTS_S = 30 * 60  # how long an event shows
+MAX_EVENTS = 200
+PHASE_TITLES = {"spec": "Spec", "working": "Working", "delivery": "Delivery", "done": "Done"}
+ACTION_TITLES = {"new_lead": "New lead", "open_lead": "Open lead", "open_task": "Open task", "remove_lead": "Remove lead",
+                 "show": "Show", "task_done": "Done", "task_iterate": "Another iteration",
+                 "set_done_days": "Done tasks shown"}
 MAX_MESSAGE = 1_000_000
 ROLES = ("worker", "reviewer")
 TERMINAL = re.compile(r"[^a-z0-9-]+")
@@ -109,10 +123,81 @@ def lead_tiles(lead):
     return {"row": [{"share": 0.36, **terminal}, {"share": 0.64, **cockpit}]}
 
 
+class Events:
+    """What happened, the latest first: `{"at": ms since the epoch, "level", "text"}` with `detail` when there is more
+    to say. `level` is `error` (failed), `ask` (waits for the owner), `good` (approved, done), `info` (started) or
+    `""`. An event shows for `EVENTS_S` seconds, at most `MAX_EVENTS` of them."""
+
+    def __init__(self, now=time.time):
+        self.now = now
+        self.items = []
+
+    def add(self, level, text, detail=None):
+        item = {"at": int(self.now() * 1000), "level": level, "text": text}
+        if detail:
+            item["detail"] = detail
+        self.items.insert(0, item)
+        del self.items[MAX_EVENTS:]
+
+    def recent(self):
+        since = int((self.now() - EVENTS_S) * 1000)
+        self.items = [item for item in self.items if item["at"] >= since]
+        return list(self.items)
+
+    def clear(self):
+        self.items = []
+
+
+def snapshot(task, roles):
+    """What of a task the events follow."""
+    return {"title": task.get("title") or task.get("id"), "phase": task.get("phase"), "approved": task.get("approved") is True,
+            "needs_owner": task.get("needs_owner") is True, "note": task.get("note"), "note_from": task.get("note_from"),
+            "roles": {role: (session["state"], session["waiting"]) for role, session in roles.items()}}
+
+
+def changes(before, after):
+    """The events of what changed from the tasks `before` to the tasks `after` (`{id: snapshot}`): `(level, text)`."""
+    found = []
+    for task_id, now in after.items():
+        was = before.get(task_id)
+        title = now["title"]
+        if was is None:
+            if now["phase"] != "done":  # a done one shows again when the window of done tasks grows
+                found.append(("", f"New task {title} in {PHASE_TITLES.get(now['phase'], now['phase'])}."))
+            continue
+        if now["phase"] != was["phase"]:
+            if now["phase"] == "done":
+                found.append(("good", f"{title} is done."))
+            elif was["phase"] == "delivery" and now["phase"] == "working":
+                who = "the owner asked for another iteration" if now["note_from"] == "owner" else "the reviewer found what to fix"
+                found.append(("", f"{title} went back to Working: {who}."))
+            else:
+                found.append(("", f"{title} went to {PHASE_TITLES.get(now['phase'], now['phase'])}."))
+        if now["approved"] and not was["approved"]:
+            found.append(("good", f"The reviewer approved {title}: it waits for you."))
+        elif now["needs_owner"] and not now["approved"] and (not was["needs_owner"] or now["note"] != was["note"]):
+            found.append(("ask", f"{title} asks you: {now['note']}" if now["note"] else f"{title} waits for you."))
+        for role in ROLES:
+            state, waiting = now["roles"].get(role, (None, None))
+            old_state, old_waiting = was["roles"].get(role, (None, None))
+            running, ran = state not in (None, "ended"), old_state not in (None, "ended")
+            if running and not ran:
+                found.append(("info", f"The {role} of {title} started."))
+            elif ran and not running and state == "ended":
+                found.append(("", f"The {role} of {title} ended."))
+            if state == "waiting" and (old_state != "waiting" or waiting != old_waiting):
+                found.append(("ask", f"The {role} of {title} waits for you: {waiting}." if waiting else f"The {role} of {title} waits for you."))
+    return found
+
+
 class Panel:
     def __init__(self, send, store=None, sessions=None, clock=time.monotonic, start=start_in_background,
-                 serve=serve_in_background):
-        self.send = send
+                 serve=serve_in_background, now=time.time):
+        self.events = Events(now)
+        self.seen = None  # the tasks of the last state, `{id: snapshot}`; the leads, `{id: name}`
+        self.seen_leads = None
+        self.failed = None  # the error of the last state, said once
+        self._send = send
         self.store = store or Store()
         self.start = start  # starts the role of a task's phase: `start(store, task_id)`
         self.serve = serve  # starts the roles asked for: `serve(store)`, the thread that does
@@ -129,6 +214,16 @@ class Panel:
         self.last = None
 
     # -- state -------------------------------------------------------------------------------------------------------
+
+    def send(self, message):
+        """To the window; what failed is an event too."""
+        if message.get("type") == "result" and not message.get("ok") and message.get("error"):
+            self.events.add("error", f"{ACTION_TITLES.get(message.get('action'), message.get('action'))}: {message['error']}")
+        elif message.get("type") == "error" and message.get("error"):
+            self.events.add("error", message["error"])
+        self._send(message)
+        if message.get("type") == "error":
+            self.send_state()  # a result is followed by the state anyway
 
     def request(self, body):
         self.requests += 1
@@ -154,6 +249,7 @@ class Panel:
         names = {lead["id"]: lead["name"] for lead in status["leads"]}
         pids = set()
         tasks = []
+        seen = {}
         for task in shown_tasks(status["tasks"], settings["done_days"]):
             recorded = task.get("sessions") if isinstance(task.get("sessions"), dict) else {}
             roles = {}
@@ -165,6 +261,7 @@ class Panel:
                     roles[role] = {"state": session["state"], "waiting": session["waiting"],
                                    "background": session.get("background") is True,
                                    "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
+            seen[task.get("id")] = snapshot(task, roles)
             tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
                          | {"lead_name": names.get(task.get("lead")), "roles": roles,
                             "done_at": done_time(task) if task.get("phase") == "done" else None,
@@ -180,7 +277,22 @@ class Panel:
                  | {"agent": self.agent_title(lead)}
                  | counts.get(lead["id"], {"tasks": 0, "open": 0}) for lead in status["leads"]]
         agents = [{"id": name, "title": agents_lib.ADAPTERS[name].title} for name in self.agents]
-        return {"type": "state", "agents": agents, "leads": leads, "tasks": tasks, "settings": settings, "error": None}
+        self.follow(seen, {lead["id"]: lead["name"] for lead in status["leads"]})
+        return {"type": "state", "agents": agents, "leads": leads, "tasks": tasks, "settings": settings, "error": None,
+                "events": self.events.recent()}
+
+    def follow(self, tasks, leads):
+        """The events of what changed since the last state; the first state is where they start from."""
+        if self.seen is not None:
+            for level, text in changes(self.seen, tasks):
+                self.events.add(level, text)
+            for lead_id, name in leads.items():
+                if lead_id not in self.seen_leads:
+                    self.events.add("", f"New lead {name}.")
+            for lead_id, name in self.seen_leads.items():
+                if lead_id not in leads:
+                    self.events.add("", f"The lead {name} was removed.")
+        self.seen, self.seen_leads, self.failed = tasks, leads, None
 
     @staticmethod
     def agent_title(lead):
@@ -194,14 +306,18 @@ class Panel:
         try:
             message = self.build()
         except HarnessError as failure:
-            message = {"type": "state", "agents": [], "leads": [], "tasks": [], "settings": None, "error": str(failure)}
+            if str(failure) != self.failed:
+                self.failed = str(failure)
+                self.events.add("error", f"The state of the harness cannot be read: {failure}")
+            message = {"type": "state", "agents": [], "leads": [], "tasks": [], "settings": None, "error": str(failure),
+                       "events": self.events.recent()}
         if not force and message == self.last:
             return
         self.last = message
         if len(json.dumps(message, ensure_ascii=False).encode("utf-8")) > MAX_MESSAGE:
-            self.send({"type": "error", "error": "The tasks are too many to show."})
+            self._send({"type": "error", "error": "The tasks are too many to show."})
             return
-        self.send(message)
+        self._send(message)
 
     # -- messages ----------------------------------------------------------------------------------------------------
 
@@ -216,6 +332,11 @@ class Panel:
             self.start_operation(kind, self.new_lead_flow(message.get("name"), message.get("dir"), message.get("agent")))
         elif kind == "open_lead":
             self.start_operation(kind, self.open_lead_flow(message.get("lead")))
+        elif kind == "open_task":
+            self.start_operation(kind, self.open_task_flow(message.get("task")))
+        elif kind == "clear_events":
+            self.events.clear()
+            self.send_state()
         elif kind == "remove_lead":
             self.start_operation(kind, self.remove_lead_flow(message.get("lead"), message.get("tasks", "keep")))
         elif kind == "show":
@@ -346,7 +467,7 @@ class Panel:
         lead = self.store.new_lead(name, folder, agent)
         return (yield from self.open_layout(lead))
 
-    def open_lead_flow(self, lead_id):
+    def open_lead_flow(self, lead_id, task=None):
         if not isinstance(lead_id, str):
             return "lead is the id of a lead"
         lead = self.store.lead(lead_id)
@@ -357,7 +478,27 @@ class Panel:
             if any(isinstance(item, dict) and item.get("uid") == lead["layout"] for item in listing.get("layouts") or []):
                 shown = yield {"op": "show-layout", "layout": lead["layout"]}
                 return None if shown.get("ok") else self.refusal(shown)
+            error = yield from self.open_layout(lead)
+            if error is None:
+                self.events.add("info", f"The layout of {lead['name']} was closed: it opened again"
+                                + (f" for {task}." if task else "."))
+            return error
         return (yield from self.open_layout(lead))
+
+    def open_task_flow(self, task_id):
+        """The layout of the task's lead: the lead's terminal and its cockpit, where the task is."""
+        if not isinstance(task_id, str):
+            return "task is the id of a task"
+        task = self.store.task(task_id)
+        title = task.get("title") or task_id
+        lead_id = task.get("lead")
+        if not lead_id:
+            return f"{title} has no lead, so it has no layout to show."
+        try:
+            self.store.lead(lead_id)
+        except HarnessError:
+            return f"the lead of {title} ({lead_id}) was removed, so it has no layout to show."
+        return (yield from self.open_lead_flow(lead_id, title))
 
     def remove_lead_flow(self, lead_id, tasks):
         if not isinstance(lead_id, str):

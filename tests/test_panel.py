@@ -1,3 +1,4 @@
+import json
 import os
 from unittest import mock
 
@@ -80,7 +81,7 @@ class PanelTest(TempCase):
     def test_the_owner_starts_no_worker_or_reviewer_from_the_panel(self):
         task = self.store.new_task("Retry")
         self.panel.handle({"type": "start", "task": task["id"], "role": "worker"})
-        self.assertEqual(self.sent[-1], {"type": "error", "error": "invalid window message"})
+        self.assertIn({"type": "error", "error": "invalid window message"}, self.sent)
 
     def test_one_action_at_a_time_and_panesmith_that_does_not_answer(self):
         self.panel.handle({"type": "new_lead", "name": "A", "dir": str(self.base)})
@@ -233,3 +234,143 @@ class PanelTest(TempCase):
         self.assertEqual(self.store.task(task), before)
         self.assertEqual(self.store.task(working)["phase"], "working")
         self.assertEqual(self.started, [])
+
+
+class Clock:
+    def __init__(self, now=1_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class PanelEventsTest(PanelTest):
+    """A click on a task shows its lead's layout; the events say what failed and what changed."""
+
+    def setUp(self):
+        super().setUp()
+        self.wall = Clock()
+        self.panel.events.now = self.wall
+
+    def events(self):
+        return [(e["level"], e["text"]) for e in self.panel.build()["events"]]
+
+    def test_a_click_on_a_task_shows_the_layout_of_its_lead_or_opens_it_again_and_says_so(self):
+        lead = self.store.new_lead("Billing")
+        self.store.set_lead_layout(lead["id"], "uid-1")
+        task = self.store.new_task("Retry", lead["id"])["id"]
+        self.panel.build()
+        self.panel.handle({"type": "open_task", "task": task})
+        self.assertEqual(self.request()["op"], "layouts")
+        self.reply(ok=True, layouts=[{"uid": "uid-1"}])
+        self.assertEqual(self.request()["op"], "show-layout")
+        self.reply(ok=True)
+        self.assertEqual(self.results()[-1], {"type": "result", "action": "open_task", "ok": True, "error": None})
+        self.assertEqual(self.events(), [], "showing a layout that is there is no event")
+        # Its layout closed meanwhile: a new one, and the events say so.
+        self.panel.handle({"type": "open_task", "task": task})
+        self.reply(ok=True, layouts=[])
+        self.assertEqual(self.request()["op"], "open-layout")
+        self.reply(ok=True, layout="uid-2")
+        self.assertEqual(self.store.lead(lead["id"])["layout"], "uid-2")
+        self.assertEqual(self.events(), [("info", "The layout of Billing was closed: it opened again for Retry.")])
+
+    def test_a_task_whose_lead_is_gone_has_no_layout_which_the_events_say(self):
+        orphan = self.store.new_task("Sync invoices")["id"]
+        lead = self.store.new_lead("Reports")
+        removed = self.store.new_task("Export", lead["id"])["id"]
+        (self.store.root / "leads" / f"{lead['id']}.json").unlink()
+        self.panel.handle({"type": "open_task", "task": orphan})
+        self.panel.handle({"type": "open_task", "task": removed})
+        self.panel.handle({"type": "open_task", "task": "task-none"})
+        self.assertFalse(any("panesmith" in m for m in self.sent), "Panesmith is asked nothing")
+        self.assertEqual([r["ok"] for r in self.results()], [False, False, False])
+        levels, texts = zip(*self.events())
+        self.assertEqual(set(levels), {"error"})
+        self.assertIn("Open task: no task task-none", texts[0])
+        self.assertEqual(texts[1], f"Open task: the lead of Export ({lead['id']}) was removed, so it has no layout to show.")
+        self.assertEqual(texts[2], "Open task: Sync invoices has no lead, so it has no layout to show.")
+
+    def test_what_failed_is_an_event(self):
+        self.panel.handle({"type": "new_lead", "name": "A", "dir": str(self.base)})
+        self.panel.handle({"type": "new_lead", "name": "B", "dir": str(self.base)})
+        self.panel.clock = lambda: 1000.0
+        self.panel.check_timeout()
+        self.panel.handle({"type": "nonsense"})
+        self.assertEqual(self.events(), [
+            ("error", "invalid window message"),
+            ("error", "New lead: Panesmith did not answer within 30 s"),
+            ("error", "New lead: another action is still running"),
+        ])
+        self.assertEqual(self.sent[-1]["type"], "state", "the window gets the event at once")
+
+    def test_the_events_say_what_changed_on_the_tasks_and_leads_since_the_last_state(self):
+        lead = self.store.new_lead("Billing")
+        old = self.store.new_task("Old", lead["id"])["id"]
+        self.store.set_phase(old, "done")
+        task = self.store.new_task("Retry", lead["id"])["id"]
+        self.assertEqual(self.events(), [], "the first state is where the events start from")
+        self.store.set_phase(task, "working")
+        fresh = self.store.new_task("Fresh", lead["id"])["id"]
+        self.store.new_lead("Reports")
+        self.assertCountEqual(self.events(), [("", "New lead Reports."), ("", "New task Fresh in Spec."), ("", "Retry went to Working.")])
+        self.panel.events.clear()
+        self.store.set_phase(task, "delivery")
+        self.store.set_phase(task, "working", "the CHF test fails", "reviewer")
+        self.store.ask_owner(fresh, "Which currency?")
+        self.assertEqual(self.events(), [("ask", "Fresh asks you: Which currency?")], "only the change between two states")
+        self.store.set_phase(task, "delivery")
+        self.panel.build()
+        self.store.set_phase(task, "working", "the CHF test fails", "reviewer")
+        self.assertEqual(self.events()[0], ("", "Retry went back to Working: the reviewer found what to fix."))
+        self.store.set_phase(task, "delivery")
+        self.store.approve(task)
+        self.assertEqual(self.events()[:2], [("good", "The reviewer approved Retry: it waits for you."), ("", "Retry went to Delivery.")])
+        self.panel.events.clear()
+        self.store.set_phase(task, "done")
+        self.store.remove_lead(self.store.leads()[1]["id"])
+        self.assertEqual(self.events(), [("", "The lead Reports was removed."), ("good", "Retry is done.")])
+        # A done task that shows again, as the window of done tasks grew, is no new task.
+        self.store.set_done_days(1)
+        record = self.store.task(old) | {"done_at": int((self.wall.now - 5 * 86400) * 1000)}
+        (self.store.task_dir(old) / "task.json").write_text(json.dumps(record))
+        self.panel.events.clear()
+        self.panel.build()
+        self.store.set_done_days(None)
+        self.assertEqual(self.events(), [])
+
+    def test_the_events_say_when_a_role_starts_ends_or_waits(self):
+        task = self.store.new_task("Retry")["id"]
+        self.store.set_session("task", task, "worker", {"role": "worker", "agent": "claude", "pid": os.getpid()})
+        live = {os.getpid(): {"pid": os.getpid(), "sessionId": "S1", "status": "busy"}}
+        with mock.patch.object(sessions_lib, "registry", return_value={}):
+            self.panel.build()
+        with mock.patch.object(sessions_lib, "registry", return_value=live):
+            self.assertEqual(self.events(), [("info", "The worker of Retry started.")])
+        live[os.getpid()]["waitingFor"] = "approve Bash"
+        with mock.patch.object(sessions_lib, "registry", return_value=live):
+            self.assertEqual(self.events()[0], ("ask", "The worker of Retry waits for you: approve Bash."))
+        with mock.patch.object(sessions_lib, "registry", return_value={}):
+            self.assertEqual(self.events()[0], ("", "The worker of Retry ended."))
+
+    def test_an_event_shows_for_half_an_hour_and_the_owner_clears_them(self):
+        self.panel.handle({"type": "nonsense"})
+        self.wall.now += panel_main.EVENTS_S - 1
+        self.assertEqual(len(self.events()), 1)
+        self.wall.now += 2
+        self.assertEqual(self.events(), [])
+        self.panel.handle({"type": "nonsense"})
+        self.panel.handle({"type": "clear_events"})
+        self.assertEqual(self.sent[-1]["events"], [])
+        for _ in range(panel_main.MAX_EVENTS + 5):
+            self.panel.events.add("", "x")
+        self.assertEqual(len(self.events()), panel_main.MAX_EVENTS)
+
+    def test_a_state_that_cannot_be_read_is_an_event_once(self):
+        self.store.new_lead("Billing")
+        (self.store.root / "leads" / "broken.json").write_text("{")
+        with mock.patch.object(self.store, "status", side_effect=panel_main.HarnessError("leads/broken.json cannot be read")):
+            self.panel.send_state()
+            self.panel.send_state(force=True)
+        self.assertEqual([e["text"] for e in self.sent[-1]["events"]],
+                         ["The state of the harness cannot be read: leads/broken.json cannot be read"])
