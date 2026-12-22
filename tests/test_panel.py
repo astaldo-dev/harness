@@ -105,6 +105,15 @@ class PanelTest(TempCase):
         self.assertEqual((shown["lead_name"], shown["needs_owner"], shown["note"]), ("Billing", True, "Which currency?"))
         self.assertEqual(shown["roles"], {"worker": {"state": "working", "waiting": None, "background": False, "terminal": "t3"}})
 
+    def test_the_state_says_who_sent_a_task_back(self):
+        task = self.store.new_task("Retry", self.store.new_lead("Billing")["id"])["id"]
+        self.store.set_phase(task, "working")
+        self.assertIsNone(self.panel.build()["tasks"][0]["note_from"])
+        self.store.set_phase(task, "delivery")
+        self.store.set_phase(task, "working", "the CHF test fails", "reviewer")
+        [shown] = self.panel.build()["tasks"]
+        self.assertEqual((shown["note"], shown["note_from"]), ("the CHF test fails", "reviewer"))
+
     def test_removing_a_lead_from_the_panel(self):
         lead = self.store.new_lead("Billing")
         task = self.store.new_task("Retry", lead["id"])

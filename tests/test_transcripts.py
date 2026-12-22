@@ -113,6 +113,28 @@ class WhatAWindowReadsTest(TempCase):
             shown = sessions.session(recorded, {}, agents=False)
         self.assertEqual((shown["id"], shown["agents"]), (session, []))
 
+    def state(self, role, background=False, **entry):
+        """The state of a session of `role` that Claude Code's registry has as `entry`."""
+        live = {42: {"pid": 42, "sessionId": "abcdef12-0000", **entry}}
+        recorded = {"role": role, "agent": "claude", **({"session": "abcdef12", "background": True} if background else {"pid": 42})}
+        shown = sessions_lib.Sessions().session(recorded, live, agents=False)
+        return shown["state"], shown["waiting"]
+
+    def test_a_worker_or_a_reviewer_whose_commands_run_in_the_background_works(self):
+        for role in ("worker", "reviewer"):
+            for background in (True, False):
+                with self.subTest(role=role, background=background):
+                    self.assertEqual(self.state(role, background, status="shell"), ("working", None))
+                    self.assertEqual(self.state(role, background, status="busy"), ("working", None))
+                    self.assertEqual(self.state(role, background, status="idle"), ("idle", None))
+                    self.assertEqual(self.state(role, background, status="shell", waitingFor="Bash"), ("waiting", "Bash"))
+
+    def test_a_lead_that_only_waits_for_its_notes_in_the_background_is_idle(self):
+        self.assertEqual(self.state("lead", status="shell"), ("idle", None))
+        self.assertEqual(self.state("lead", status="idle"), ("idle", None))
+        self.assertEqual(self.state("lead", status="busy"), ("working", None))
+        self.assertEqual(self.state("lead", status="shell", waitingFor="Bash"), ("waiting", "Bash"))
+
     def test_the_processes_are_asked_for_once_and_only_for_a_process_in_a_terminal(self):
         with mock.patch.object(sessions_lib, "parents", return_value={30: 20, 20: 10}) as parents:
             self.assertIsNone(sessions_lib.Shells([]).terminal_of(30), "no terminal has a shell")

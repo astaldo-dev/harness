@@ -262,7 +262,8 @@ class Panel:
                                    "background": session.get("background") is True,
                                    "terminal": terminal_of(session["pid"]) if session["state"] != "ended" else None}
             seen[task.get("id")] = snapshot(task, roles)
-            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "needs_owner", "lead", "branch")}
+            tasks.append({key: task.get(key) for key in ("id", "title", "phase", "note", "note_from", "needs_owner", "lead",
+                                                          "branch")}
                          | {"lead_name": names.get(task.get("lead")), "roles": roles,
                             "done_at": done_time(task) if task.get("phase") == "done" else None,
                             "iteration": iteration_of(task), "approved": task.get("approved") is True})

@@ -315,7 +315,10 @@ by phase in four columns (`Spec`, `Working`, `Delivery`, `Done`, the latest
 done first); a card in `Delivery` says whether its reviewer still checks it
 or approved it, and an approved one offers `Done` (`task_done`) and
 `Another iteration` (`task_iterate` with what to do, which starts the
-worker as `phase working --note` does). A click on a card (`open_task`)
+worker as `phase working --note` does). A card shows the task's `note`, but
+not what the reviewer found: neither the note of its approval nor what it
+sent back to fix (`noteOf` in `apps/panel/index.html`); a question for the
+owner always shows. A click on a card (`open_task`)
 shows the layout of the task's lead, or opens it anew when it was closed;
 **Leads** in the head opens one (`open_lead`) or removes it. A lead's layout
 is its terminal, where the owner talks to the lead (`harness run lead`),
@@ -343,3 +346,10 @@ in its session asks it for a fresh answer. Only the cockpit reads the
 subagents and workflows of a session; the control panel and Notes do not
 show them and do not read them. `ps` is asked only when a running session
 is to be matched to a terminal.
+
+The state of a session in Claude Code is what its registry says
+(`sessions.session_state`): `waitingFor` is `waiting`, `busy` `working`.
+`shell`, a turn that ended while commands of the session go on in the
+background, is `working` too for a worker and a reviewer, as the session goes
+on by itself once they end; for a lead it is `idle`, because a lead always
+has `harness note wait` in the background.

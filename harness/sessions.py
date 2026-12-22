@@ -45,7 +45,8 @@ RACY_NS = 2_000_000_000  # a folder changed this recently is listed again: its t
 HEAD_BYTES = 4096  # where the first line of a rollout names its session, before the long texts it carries
 SESSION_OF = re.compile(rb'"session_id"\s*:\s*"([^"]*)"')
 TURNS = {"task_started": True, "task_complete": False, "turn_aborted": False}  # the event of a turn -> it works
-STATES = {"busy": "working", "working": "working", "idle": "idle", "shell": "idle"}
+# `shell`: the turn ended and commands the session runs in the background go on; it goes on by itself once they end.
+STATES = {"busy": "working", "working": "working", "idle": "idle", "shell": "working"}
 
 
 def claude_dir():
@@ -166,12 +167,16 @@ def registry():
     return found
 
 
-def session_state(entry):
-    """`(state, waiting)` of a live session: `working`, `waiting` (for the user, e.g. a permission) or `idle`."""
+def session_state(entry, role):
+    """`(state, waiting)` of a live session of `role`: `working`, `waiting` (for the user, e.g. a permission) or `idle`.
+    A lead always has `harness note wait` in the background, so in `shell` it is `idle`: it waits for the owner."""
     waiting = entry.get("waitingFor")
     if isinstance(waiting, str) and waiting:
         return "waiting", waiting
-    return STATES.get(entry.get("status"), "idle"), None
+    status = entry.get("status")
+    if role == "lead" and status == "shell":
+        return "idle", None
+    return STATES.get(status, "idle"), None
 
 
 class Transcripts:
@@ -412,7 +417,7 @@ class Sessions:
         entry = next((e for e in live.values() if e["sessionId"].startswith(short)), None)
         path = transcript_of(short)
         if entry is not None:
-            state, waiting = session_state(entry)
+            state, waiting = session_state(entry, recorded.get("role"))
             session_id = entry["sessionId"]
         else:
             session_id = path.stem if path is not None else short
@@ -438,7 +443,7 @@ class Sessions:
         pid = recorded.get("pid")
         entry = live.get(pid)
         if entry is not None:
-            state, waiting = session_state(entry)
+            state, waiting = session_state(entry, recorded.get("role"))
             seen = {"id": entry["sessionId"], "name": entry.get("name") if isinstance(entry.get("name"), str) else None,
                     "cwd": entry.get("cwd") if isinstance(entry.get("cwd"), str) else None}
             self.known[pid] = seen

@@ -7,7 +7,7 @@ import vm from 'node:vm'
 const html = readFileSync(new URL('../apps/panel/index.html', import.meta.url), 'utf8')
 const source = html.match(/<script id="model">([\s\S]*?)<\/script>/)[1]
 const model = vm.createContext({})
-vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, agentChoice, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote, eventsOf, eventClock, cardOpens, leadLine }`, model)
+vm.runInContext(`${source}\nthis.api = { actionsOf, boardOf, agentChoice, removalOf, removalText, doneAgo, doneDaysOptions, deliveryOf, iterationLabel, iterationNote, noteOf, eventsOf, eventClock, cardOpens, leadLine }`, model)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const actionsOf = (task) => plain(model.api.actionsOf(task)).map((a) => a.label)
 const boardOf = (state) => plain(model.api.boardOf(state))
@@ -31,6 +31,24 @@ test('a card names its iteration from the second one on', () => {
   assert.equal(model.api.iterationLabel({ iteration: 1 }), null)
   assert.equal(model.api.iterationLabel({}), null)
   assert.equal(model.api.iterationLabel({ iteration: 3 }), 'iteration 3')
+})
+
+test('a card does not show what the reviewer found', () => {
+  const approved = { phase: 'delivery', approved: true, needs_owner: true }
+  assert.equal(model.api.noteOf({ ...approved, note: 'Reviewed: the tests pass.\nDone, or another iteration?' }), null)
+  assert.equal(model.api.noteOf({ ...approved, note: 'Reviewed. Done, or another iteration?' }), null)
+  assert.equal(model.api.noteOf({ phase: 'working', note_from: 'reviewer', needs_owner: false, note: 'the CHF test fails' }), null)
+})
+
+test('a card shows every other note, a question for the owner with its flag', () => {
+  const noteOf = model.api.noteOf
+  assert.equal(noteOf({ phase: 'working', note_from: 'reviewer', needs_owner: true, note: 'Which currency?' }), '⚑ Which currency?')
+  assert.equal(noteOf({ phase: 'working', needs_owner: true, note: 'Which currency?' }), '⚑ Which currency?')
+  assert.equal(noteOf({ phase: 'delivery', approved: true, needs_owner: true, note: 'Merge it now?' }), '⚑ Merge it now?')
+  assert.equal(noteOf({ phase: 'working', note_from: 'owner', needs_owner: false, note: 'Log the retries' }), 'Log the retries')
+  assert.equal(noteOf({ phase: 'delivery', note_from: 'reviewer', approved: false, note: 'The CHF test passes' }), 'The CHF test passes')
+  assert.equal(noteOf({ phase: 'working', note: null }), null)
+  assert.equal(noteOf(null), null)
 })
 
 test('another iteration needs what to do, at most 2000 characters', () => {
