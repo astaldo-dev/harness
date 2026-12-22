@@ -281,6 +281,16 @@ function deliveryOf(task) {
   return { label: running ? 'The reviewer checks it' : 'Waits for its reviewer', waits: false }
 }
 
+// The note a card shows, or null. Not what the reviewer found: neither its approval ("Reviewed: ... Done, or another
+// iteration?", as the harness writes it) nor what it sent back to fix. A question for the owner always shows, also on a
+// task the reviewer approved or sent back before.
+function noteOf(task) {
+  if (!task || typeof task.note !== 'string' || !task.note) return null
+  if (task.approved === true && /^Reviewed[:.] [\s\S]*Done, or another iteration\?$/.test(task.note)) return null
+  if (task.phase === 'working' && task.note_from === 'reviewer' && task.needs_owner !== true) return null
+  return task.needs_owner === true ? `⚑ ${task.note}` : task.note
+}
+
 // The iteration a card names: from the second one on, `iteration 2`; else null.
 function iterationLabel(task) {
   return task && Number.isInteger(task.iteration) && task.iteration > 1 ? `iteration ${task.iteration}` : null
@@ -434,7 +444,8 @@ function card(task) {
     if (typeof task.done_at === 'number' && task.done_at) when.title = new Date(task.done_at).toLocaleString()
     node.append(when)
   }
-  if (task.note) node.append(el('div', 'note', `${task.needs_owner ? '⚑ ' : ''}${task.note}`))
+  const note = noteOf(task)
+  if (note) node.append(el('div', 'note', note))
   const roles = el('div', 'roles')
   for (const [role, session] of Object.entries(task.roles || {})) {
     const label = STATE_LABELS[session.state] || session.state
