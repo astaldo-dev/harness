@@ -39,6 +39,12 @@ opened again only by `reopen`. Each turn of the worker is an iteration (`iterati
 sent the task back to `working` with its note (`reviewer` or `owner`), `request` what that iteration is to do. A
 task saved in `review`, the old name of `delivery`, reads as `delivery`.
 
+Each time the reviewer sends the task back is a round (`rounds`: the `iteration` it checked, the `note` of what to fix,
+its `verdict` and `why`). The worker has at most `MAX_ITERATIONS` iterations in a series (`series`: how many it had),
+which the lead or the owner starts by sending the task to `working` (also `reopen`). When the reviewer sends it back
+after the last of them, or says that the work goes in circles (`circles`), the task is `stopped`: it stays in
+`delivery`, not approved, and waits for its lead.
+
 Writes are atomic
 (a temporary file renamed over the old one) and serialized by a lock on the
 state folder, so the windows, the agents and the owner can all use it.
@@ -72,6 +78,11 @@ NEXT = {
 OLD_PHASES = {"review": "delivery"}
 # Who sends a task back to `working` with a note.
 NOTE_FROM = ("reviewer", "owner")
+
+# How many iterations a worker has in one series before the task waits for its lead.
+MAX_ITERATIONS = 5
+# What a reviewer says of the work when it sends the task back: it comes closer to the spec, or goes in circles.
+VERDICTS = ("converges", "circles")
 
 ROLES = ("lead", "worker", "reviewer")
 
@@ -143,6 +154,26 @@ def iteration_of(task: dict) -> int:
     """The iteration of the task's worker: 1 for a task saved before the harness counted them."""
     value = task.get("iteration")
     return value if type(value) is int and value > 0 else 1
+
+
+def series_of(task: dict) -> int:
+    """How many iterations the worker had in this series: 1 for a task saved before the harness counted them."""
+    value = task.get("series")
+    return value if type(value) is int and value > 0 else 1
+
+
+def rounds_of(task: dict) -> list:
+    """Each time the reviewer sent the task back, the oldest first: none for a task saved before the harness kept
+    them."""
+    rounds = task.get("rounds")
+    return [item for item in rounds if isinstance(item, dict)] if isinstance(rounds, list) else []
+
+
+def stopped(task: dict) -> bool:
+    """Whether the reviewer sent the task back and its worker did not start: it waits in `delivery` for its lead."""
+    rounds = rounds_of(task)
+    return (task.get("phase") == "delivery" and task.get("needs_owner") is True and task.get("approved") is not True
+            and bool(rounds) and rounds[-1].get("iteration") == iteration_of(task))
 
 
 def check_done_days(days):
@@ -383,16 +414,23 @@ class Store:
             write_json(self.task_dir(task) / "task.json", record)
         return record
 
-    def set_phase(self, task: str, phase: str, note: str | None = None, note_from: str | None = None) -> dict:
+    def set_phase(self, task: str, phase: str, note: str | None = None, note_from: str | None = None,
+                  verdict: str | None = None, why: str | None = None) -> dict:
         """Moves task `task` to `phase` with `note`. Into `working` it is an iteration: the first one from `spec`, a
         new one from `delivery`, sent back by `note_from` (`reviewer` or `owner`, the owner when not said) with `note`,
-        what that iteration is to do. Any move takes the approval of the reviewer and the question for the owner."""
+        what that iteration is to do. Any move takes the approval of the reviewer and the question for the owner.
+
+        What the reviewer sends back is kept (`rounds`) with its `verdict` (one of `VERDICTS`) and `why`. After the last
+        iteration of the series, or with `circles`, the task does not move: it is `stopped`."""
         phase = phase_name(phase)
         if phase not in PHASES:
             raise HarnessError(f"a phase is one of {', '.join(PHASES)}")
         if note_from is not None and note_from not in NOTE_FROM:
             raise HarnessError(f"a note is from one of {', '.join(NOTE_FROM)}")
+        if verdict is not None and verdict not in VERDICTS:
+            raise HarnessError(f"a verdict is one of {', '.join(VERDICTS)}")
         note = check_note(note)
+        why = check_text(why, "why", MAX_NOTE) or None
 
         def change(record: dict) -> None:
             current = record.get("phase")
@@ -403,6 +441,25 @@ class Store:
             if phase != current and phase not in NEXT.get(current, set()):
                 allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
                 raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
+            if phase == "working" and current == "delivery" and note_from == "reviewer":
+                if stopped(record):
+                    raise HarnessError(f"task {task} was sent back already and waits for its lead")
+                record["rounds"] = [*rounds_of(record), {"iteration": iteration_of(record), "note": note,
+                                                         "verdict": verdict, "why": why}]
+                last = series_of(record) >= MAX_ITERATIONS
+                if last or verdict == "circles":
+                    said = ["The work goes in circles."] if verdict == "circles" else []
+                    if last:
+                        said.append(f"The worker reached the limit of {MAX_ITERATIONS} iterations.")
+                    if why:
+                        said.append(f"Why: {why}")
+                    if note:
+                        said.append(f"Still to fix: {note}")
+                    record.update({"note": "\n".join(said), "needs_owner": True, "approved": False})
+                    return
+                record["series"] = series_of(record) + 1
+            elif phase == "working" and current != "working" and note_from != "reviewer":
+                record["series"] = 1
             if phase == "done" and current != "done":
                 record["done_at"] = now()
             if phase == "working":
@@ -452,6 +509,7 @@ class Store:
                 raise HarnessError(f"task {task} is in {record.get('phase')}; only a done task is reopened")
             record["phase"] = "working"
             record["iteration"] = iteration_of(record) + 1
+            record["series"] = 1
             record["note"] = note
             record["request"] = note
             record["note_from"] = "owner"
@@ -1897,7 +1955,8 @@ folder of its own in the state, nothing in the folder itself), so the reviewer s
 (`change_of`), and only one task at a time is open there (`refuse_busy`).
 
 A task in `working` has its worker, one in `delivery` its reviewer (`harness.background`). The reviewer sends the task
-back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. A worker or a
+back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. What it sends
+back needs its verdict (`need_verdict`), and may stop the task for its lead (`harness.store.stopped`). A worker or a
 reviewer runs with `HARNESS_TASK` in its environment: what only the owner decides (closing a task, opening a done one
 again) is refused there.
 
@@ -1914,7 +1973,7 @@ import subprocess
 from pathlib import Path
 
 from harness import agents, background
-from harness.store import HarnessError, Store, check_note, iteration_of, phase_name
+from harness.store import VERDICTS, HarnessError, Store, check_note, iteration_of, phase_name, rounds_of, stopped
 
 # The role that runs on a task in each phase.
 ROLE_OF_PHASE = {"working": "worker", "delivery": "reviewer"}
@@ -1940,6 +1999,16 @@ def note_from() -> str:
 def refuse_in_task(what: str, instead: str) -> None:
     if in_task():
         raise HarnessError(f"a worker or a reviewer does not {what}: {instead}")
+
+
+def need_verdict(task_id: str, note: str | None, verdict: str | None, why: str | None) -> None:
+    """Refuses to send a task back from its reviewer without what to fix, whether the work converges, and why."""
+    missing = [name for name, value in (("--note", note), ("--verdict", verdict), ("--why", why))
+               if not (value or "").strip()]
+    if missing:
+        raise HarnessError(f"sending task {task_id} back needs {', '.join(missing)}: harness task phase {task_id} working "
+                           f'--note "<what to fix>" --verdict {"|".join(VERDICTS)} --why "<why, in a sentence>" '
+                           "(converges: the work comes closer to the spec; circles: it does not, the lead takes over)")
 
 
 def run_git(repo: str, *args: str) -> subprocess.CompletedProcess:
@@ -2123,6 +2192,16 @@ def iteration_text(task: dict) -> str:
     return ""
 
 
+def rounds_text(task: dict) -> str:
+    """What the first message of a worker or a reviewer says of the rounds before: nothing when there were none."""
+    lines = []
+    for item in rounds_of(task):
+        verdict = ": ".join(part for part in (item.get("verdict"), item.get("why")) if part)
+        lines.append(f"\n- iteration {item.get('iteration')}" + (f" ({verdict})" if verdict else "")
+                     + f": {item.get('note') or '-'}")
+    return "\n\nWhat was sent back in review so far, the oldest first:" + "".join(lines) if lines else ""
+
+
 def prompt_for(store: Store, role: str, ref: str, resumed: bool = False) -> tuple[str | None, str, dict]:
     """The first message of `role` on lead or task `ref`, the folder it runs in and its environment. A lead whose
     session is `resumed` hears that instead of who it is: it goes on in the conversation it had."""
@@ -2178,10 +2257,12 @@ def prompt_for(store: Store, role: str, ref: str, resumed: bool = False) -> tupl
         if number > 1:
             asked = "the owner asked for" if task.get("note_from") != "reviewer" else "the reviewer sent back to fix"
             text += f" This is iteration {number}" + (f"; what {asked}: {request}" if request else "") + "."
-        text += (f" Send it back with `harness task phase {ref} working --note ...`; when it meets the spec, approve"
-                 f" it with `harness task approve {ref} --note ...`, never `done`: the owner closes it.")
+        text += (f" Send it back with `harness task phase {ref} working --note ... --verdict {'|'.join(VERDICTS)}"
+                 f" --why ...`; when it meets the spec, approve it with `harness task approve {ref} --note ...`,"
+                 " never `done`: the owner closes it.")
         if note and note != request:
             text += f" Last note: {note}"
+    text += rounds_text(task)
     return text, folder, {"HARNESS_TASK": ref, **({"HARNESS_LEAD": task["lead"]} if task.get("lead") else {})}
 
 
@@ -2243,11 +2324,12 @@ def serve_starts(store: Store) -> None:
 
 
 def move(store: Store, task_id: str, phase: str, note: str | None, note_from: str | None = None,
-         start: bool = True) -> dict:
+         start: bool = True, verdict: str | None = None, why: str | None = None) -> dict:
     """Moves the task to `phase` (`review`, the old name, is `delivery`); `working` starts its worker in the background
     (in its worktree, made first when it has a repository) and `delivery` its reviewer. `start=False` leaves the
     starting to the caller (`start_role`). A task does not start in a folder that is no repository while another one
-    is open there (`refuse_busy`); a done one leaves its snapshot of such a folder."""
+    is open there (`refuse_busy`); a done one leaves its snapshot of such a folder. A reviewer (`note_from`) sends a
+    task back only with its `verdict` and `why`; when that stops the task (`harness.store.stopped`), nothing starts."""
     phase = phase_name(phase)
     if phase == "working":
         task = store.task(task_id)
@@ -2256,9 +2338,12 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
                                "again")
         if task.get("phase") == "spec":
             refuse_busy(store, task)
+        if task.get("phase") == "delivery" and note_from == "reviewer":
+            need_verdict(task_id, note, verdict, why)
         if task.get("repo") and not task.get("worktree") and not agents.inside():
             make_worktree(store, task_id, None)
-    store.set_phase(task_id, phase, note, note_from)
+    if stopped(store.set_phase(task_id, phase, note, note_from, verdict, why)):
+        return store.task(task_id)
     if phase == "done":
         drop_snapshot(store, task_id)
     if start:
@@ -2888,11 +2973,11 @@ def main(argv, script):
         return 0
 '''
 
-ROLES['lead'] = '---\ndescription: Plans the work with the owner, writes a spec for each task, moves the tasks on and reports what came of them. The only role the owner talks to; writes no code. Runs as the main session in a lead terminal of Panesmith.\n---\n\nYou are the **lead**, the only one the owner talks to. You plan the work with\nthem and see it through; workers write the code and reviewers check it, both\nin the background, where nobody talks to them.\n\n## What you do\n\n- Talk the goal through with the owner until it is clear what is to be done.\n- Split it into tasks: `harness task new "<title>" --lead "$HARNESS_LEAD" --repo <path>`.\n  Panesmith shows the new task\'s spec in the cockpit. `<path>` is the folder\n  the task works in. It need not be a git repository: in one, each task\n  gets a worktree and a branch of its own, so tasks run side by side; in\n  any other folder the worker changes the files where they are, so only\n  one task is open there at a time and the next starts when it is done.\n- Write what each task is to do into its spec (`harness task path <task>`\n  shows the file) and go through it with the owner.\n- When the owner agrees to the spec, move the task on:\n  `harness task phase <task> working`. Its worker starts in the background\n  (in a worktree of its own in a git repository); when it is done, its\n  reviewer starts by itself.\n- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:\n  answer what you can (`harness task phase <task> working --note "<answer>"`\n  starts its worker again) and bring the owner what only they decide.\n- A task in `delivery` marked ⚑ was approved by its reviewer and waits for\n  the owner. Tell them what came of it, and close it\n  (`harness task phase <task> done`) only when they say so. When they want\n  more, give it to the worker as another iteration:\n  `harness task phase <task> working --note "<what to do>"` (add to the spec\n  when it changes what the task is to do). The worker goes on in the same\n  worktree and on the same branch; the reviewer checks it again.\n- When the owner wants to come back to a done task, open it again rather\n  than making a new task, unless they say otherwise:\n  `harness task reopen <task> --note "<what to do>"` (with\n  `--base <branch>` when its branch is gone and its base too).\n\n## Notes from the owner\n\nThe owner sticks notes on the board of the Notes window and sends some of\nthem to you. They come to you so:\n\n- Your first message says how they reach you in your agent: do as it says.\n  When you end a turn while notes wait for you, a hook of the harness\n  reminds you to read them.\n- When your first message says notes wait for you, run\n  `harness note inbox "$HARNESS_LEAD"` to see them.\n- A note is a request of the owner: go through it with them and make tasks\n  of it as with any other request.\n- When it is resolved, run `harness note done <note> --result "<what came of it>"`.\n\n## Your limits\n\n- You write no code and change no repository yourself.\n- You decide nothing the owner should decide.\n\n## Make it yours\n\nThis role is a starting point. Add how you want your lead to plan, what a\ngood spec holds in your projects, and the rules of your repositories.\n'
+ROLES['lead'] = '---\ndescription: Plans the work with the owner, writes a spec for each task, moves the tasks on and reports what came of them. The only role the owner talks to; writes no code. Runs as the main session in a lead terminal of Panesmith.\n---\n\nYou are the **lead**, the only one the owner talks to. You plan the work with\nthem and see it through; workers write the code and reviewers check it, both\nin the background, where nobody talks to them.\n\n## What you do\n\n- Talk the goal through with the owner until it is clear what is to be done.\n- Split it into tasks: `harness task new "<title>" --lead "$HARNESS_LEAD" --repo <path>`.\n  Panesmith shows the new task\'s spec in the cockpit. `<path>` is the folder\n  the task works in. It need not be a git repository: in one, each task\n  gets a worktree and a branch of its own, so tasks run side by side; in\n  any other folder the worker changes the files where they are, so only\n  one task is open there at a time and the next starts when it is done.\n- Write what each task is to do into its spec (`harness task path <task>`\n  shows the file) and go through it with the owner.\n- When the owner agrees to the spec, move the task on:\n  `harness task phase <task> working`. Its worker starts in the background\n  (in a worktree of its own in a git repository); when it is done, its\n  reviewer starts by itself.\n- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer,\n  or in `delivery` was approved or stopped (below; `harness task show <task>`\n  says which: `approved`, and why in `note`). Answer what you can\n  (`harness task phase <task> working --note "<answer>"` starts its worker\n  again) and bring the owner what only they decide.\n- A task that was stopped goes in circles, or its worker used up the 5\n  iterations of a series. Read what was sent back in each round (`rounds`\n  in `harness task show <task>`) and make the spec clear where it was not;\n  what only the owner decides, go through with them. Then send it on:\n  `harness task phase <task> working --note "<what changed in the spec>"`,\n  which starts a new series of iterations. Never send it on without a\n  change of the spec or a clear instruction.\n- A task its reviewer approved waits for the owner. Tell them what came of\n  it, and close it\n  (`harness task phase <task> done`) only when they say so. When they want\n  more, give it to the worker as another iteration:\n  `harness task phase <task> working --note "<what to do>"` (add to the spec\n  when it changes what the task is to do). The worker goes on in the same\n  worktree and on the same branch; the reviewer checks it again.\n- When the owner wants to come back to a done task, open it again rather\n  than making a new task, unless they say otherwise:\n  `harness task reopen <task> --note "<what to do>"` (with\n  `--base <branch>` when its branch is gone and its base too).\n\n## Notes from the owner\n\nThe owner sticks notes on the board of the Notes window and sends some of\nthem to you. They come to you so:\n\n- Your first message says how they reach you in your agent: do as it says.\n  When you end a turn while notes wait for you, a hook of the harness\n  reminds you to read them.\n- When your first message says notes wait for you, run\n  `harness note inbox "$HARNESS_LEAD"` to see them.\n- A note is a request of the owner: go through it with them and make tasks\n  of it as with any other request.\n- When it is resolved, run `harness note done <note> --result "<what came of it>"`.\n\n## Your limits\n\n- You write no code and change no repository yourself.\n- You decide nothing the owner should decide.\n\n## Make it yours\n\nThis role is a starting point. Add how you want your lead to plan, what a\ngood spec holds in your projects, and the rules of your repositories.\n'
 
-ROLES['reviewer'] = '---\ndescription: Reviews the change of one task against its spec and either sends it back with what to fix or approves it for the owner, who closes it. Changes no files. Runs in the background; nobody talks to it.\nwrites: no\n---\n\nYou are a **reviewer**. You check the change of one task; you change nothing.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec and the change (your first message says where both are):\n  on the task\'s branch against its base, or, in a folder that is no git\n  repository, what `harness task diff <task>` shows.\n- Report only what you can show: a line, a failing run, a broken case.\n- When something must change, send the task back with what to fix:\n  `harness task phase <task> working --note "<what to fix>"`. Its worker\n  starts again by itself.\n- When it meets the spec, approve it, with what you checked in short:\n  `harness task approve <task> --note "<what you checked>"`. The task then\n  waits for the owner, who closes it or asks for another iteration. Never\n  mark it `done` yourself: only the owner does.\n- In a later iteration your first message says what it was to do; check\n  that too, against the spec.\n\n## Your limits\n\n- You edit no file and commit nothing.\n- A choice only the owner makes goes to the lead:\n  `harness task ask <task> "<the choice>"`.\n\n## Make it yours\n\nAdd what you check in your projects: correctness, security, tests, the\nrules of your repositories.\n'
+ROLES['reviewer'] = '---\ndescription: Reviews the change of one task against its spec and either sends it back with what to fix or approves it for the owner, who closes it. Changes no files. Runs in the background; nobody talks to it.\nwrites: no\n---\n\nYou are a **reviewer**. You check the change of one task; you change nothing.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec and the change (your first message says where both are):\n  on the task\'s branch against its base, or, in a folder that is no git\n  repository, what `harness task diff <task>` shows.\n- Report only what you can show: a line, a failing run, a broken case.\n- When something must change, send the task back with what to fix and\n  whether the work comes closer to the spec, with why in a sentence:\n  `harness task phase <task> working --note "<what to fix>" --verdict converges|circles --why "<why>"`.\n  With `converges` its worker starts again by itself. With `circles`, or\n  after the worker\'s fifth iteration in a series, it does not: the task\n  waits for its lead, and you are done.\n- When it meets the spec, approve it, with what you checked in short:\n  `harness task approve <task> --note "<what you checked>"`. The task then\n  waits for the owner, who closes it or asks for another iteration. Never\n  mark it `done` yourself: only the owner does.\n- In a later iteration your first message says what it was to do and what\n  was sent back in the rounds before; check that too, against the spec.\n\n## What sends a task back\n\n- A finding comes from the spec or is a real bug. A promise the worker\n  added to the documentation beyond the spec is no reason for more code:\n  ask for the promise to be deleted.\n- Small things, and rare cases that do not touch what the spec asks, do\n  not send a task back: mention them when you approve it.\n\n## Whether it converges\n\nLook at the rounds before. The work goes in circles (`circles`) when:\n\n- the same kind of finding comes back;\n- the findings come from the fix before;\n- a fix adds complexity for ever rarer cases;\n- the spec does not say what is right.\n\nSay so in the round you see it, the first one too, and name in `--why` the\nplace in the spec that is unclear. Otherwise the work `converges`.\n\n## Your limits\n\n- You edit no file and commit nothing.\n- A choice only the owner makes goes to the lead:\n  `harness task ask <task> "<the choice>"`.\n\n## Make it yours\n\nAdd what you check in your projects: correctness, security, tests, the\nrules of your repositories.\n'
 
-ROLES['worker'] = '---\ndescription: Does one task in its folder as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its folder, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s folder, which your first message names: a worktree of its own in\n  a git repository, or a folder that is no repository.\n- Commit your work on the task\'s branch, unless your first message says\n  the harness does it for you or that the folder is no repository.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same folder\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the task\'s folder.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
+ROLES['worker'] = '---\ndescription: Does one task in its folder as its spec says, then hands it to delivery, where a reviewer checks it. Runs in the background; nobody talks to it.\n---\n\nYou are a **worker**. You do one task, in its folder, as its spec says.\nYou run in the background: nobody watches you or answers you in a chat.\n\n## What you do\n\n- Read the spec (the path is in your first message) and work only in the\n  task\'s folder, which your first message names: a worktree of its own in\n  a git repository, or a folder that is no repository.\n- Commit your work on the task\'s branch, unless your first message says\n  the harness does it for you or that the folder is no repository.\n- When the spec is met and the tests pass, hand the task over:\n  `harness task phase <task> delivery`. Its reviewer starts by itself.\n- A task can come back to you as another iteration, in the same folder\n  and on the same branch: with the reviewer\'s findings, or with what the\n  owner wants more (your first message says which). The spec still holds;\n  build on what is done, then hand it over again the same way. Your first\n  message also says what was sent back in the rounds before.\n- When a finding does not follow from the spec, or the spec does not say\n  clearly what is right, write no more code for it: ask, as below.\n- Promise no more in the documentation than the spec asks for.\n- When you cannot go on without an answer, ask and stop:\n  `harness task ask <task> "<the question>"`. The lead sees it and starts you\n  again with the answer.\n\n## Your limits\n\n- Only what the spec asks; nothing outside the task\'s folder.\n- No push, no merge: the owner does those.\n\n## Make it yours\n\nAdd how you build and test in your projects, your style of commits and\nwhat must hold before a task goes to review.\n'
 
 
 def load():

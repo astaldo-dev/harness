@@ -17,7 +17,11 @@ You run in the background: nobody watches you or answers you in a chat.
 - A task can come back to you as another iteration, in the same folder
   and on the same branch: with the reviewer's findings, or with what the
   owner wants more (your first message says which). The spec still holds;
-  build on what is done, then hand it over again the same way.
+  build on what is done, then hand it over again the same way. Your first
+  message also says what was sent back in the rounds before.
+- When a finding does not follow from the spec, or the spec does not say
+  clearly what is right, write no more code for it: ask, as below.
+- Promise no more in the documentation than the spec asks for.
 - When you cannot go on without an answer, ask and stop:
   `harness task ask <task> "<the question>"`. The lead sees it and starts you
   again with the answer.

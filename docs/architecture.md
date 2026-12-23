@@ -16,7 +16,10 @@ All state is in one folder: `$HARNESS_STATE`, else
   recorded it counts its `updated`), `iteration` (the worker's turn, from
   1), `request` and `note_from` (what the iteration is to do and who asked
   for it: `reviewer` or `owner`), `approved` (its reviewer approved it in
-  `delivery`), `reopened` (a done task opened again, until it moves on) and
+  `delivery`), `rounds` (each time the reviewer sent it back: `iteration`,
+  the one it checked, `note`, what to fix, `verdict` and `why`), `series`
+  (how many iterations the worker had in this series),
+  `reopened` (a done task opened again, until it moves on) and
   `sessions`, the agent session of each role (`worker`, `reviewer`) that
   runs or ran last on it, and `start`, the role asked to be started on it
   from inside a sandbox, until the harness outside starts it.
@@ -75,7 +78,8 @@ sets `needs_owner` with the question in `note`. The move to `done` records
 review` is `delivery`.
 
 **Delivery.** The move to `delivery` starts the reviewer. It sends the task
-back (`phase working --note`, `note_from: reviewer`) or approves it:
+back (`phase working --note --verdict --why`, `note_from: reviewer`) or
+approves it:
 `harness task approve <task> [--note]` keeps it in `delivery` with
 `approved` and `needs_owner` and the note "Reviewed: ... Done, or another
 iteration?". Then the owner decides: `phase done`, or another iteration
@@ -88,7 +92,22 @@ from `delivery` back to `working`, and each `reopen`, adds one. The first
 message of the worker says which iteration it is, whether it fixes the
 reviewer's findings or does what the owner asked, and that the spec stays
 and what is done is kept. The reviewer's says the iteration and what it
-was to do.
+was to do. Both list the rounds before (`rounds`).
+
+**Rounds.** A reviewer sends a task back only with what to fix, a verdict
+(`converges` or `circles`) and why; without one of them the command is
+refused and says what is missing (`tasks.need_verdict`). The lead and the
+owner give none. Each round is kept in `rounds`. With `converges` the
+worker starts. With `circles`, or when the worker had `MAX_ITERATIONS` (5,
+`harness/store.py`) iterations in the series, it does not: the task stays
+in `delivery` in the same iteration, not approved, with `needs_owner` and
+a `note` of why it stopped and what is still to fix (`store.stopped`), and
+its reviewer cannot send it back again. A series starts when the lead or
+the owner sends the task to `working` from another phase or reopens it;
+each round after which the worker starts adds one to `series`. An answer
+to a question in `working` starts no series. A task saved before the
+harness counted them has no `rounds` and is in the first iteration of its
+series.
 
 **Reopen.** `harness task reopen <task> --note <text> [--base <branch>]`
 takes a done task back to `working` (`done_at` goes) and starts its
@@ -318,7 +337,7 @@ or approved it, and an approved one offers `Done` (`task_done`) and
 worker as `phase working --note` does). A card shows the task's `note`, but
 not what the reviewer found: neither the note of its approval nor what it
 sent back to fix (`noteOf` in `apps/panel/index.html`); a question for the
-owner always shows. A click on a card (`open_task`)
+owner, and why a task was stopped, always show. A click on a card (`open_task`)
 shows the layout of the task's lead, or opens it anew when it was closed;
 **Leads** in the head opens one (`open_lead`) or removes it. A lead's layout
 is its terminal, where the owner talks to the lead (`harness run lead`),

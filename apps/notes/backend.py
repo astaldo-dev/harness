@@ -39,6 +39,12 @@ opened again only by `reopen`. Each turn of the worker is an iteration (`iterati
 sent the task back to `working` with its note (`reviewer` or `owner`), `request` what that iteration is to do. A
 task saved in `review`, the old name of `delivery`, reads as `delivery`.
 
+Each time the reviewer sends the task back is a round (`rounds`: the `iteration` it checked, the `note` of what to fix,
+its `verdict` and `why`). The worker has at most `MAX_ITERATIONS` iterations in a series (`series`: how many it had),
+which the lead or the owner starts by sending the task to `working` (also `reopen`). When the reviewer sends it back
+after the last of them, or says that the work goes in circles (`circles`), the task is `stopped`: it stays in
+`delivery`, not approved, and waits for its lead.
+
 Writes are atomic
 (a temporary file renamed over the old one) and serialized by a lock on the
 state folder, so the windows, the agents and the owner can all use it.
@@ -72,6 +78,11 @@ NEXT = {
 OLD_PHASES = {"review": "delivery"}
 # Who sends a task back to `working` with a note.
 NOTE_FROM = ("reviewer", "owner")
+
+# How many iterations a worker has in one series before the task waits for its lead.
+MAX_ITERATIONS = 5
+# What a reviewer says of the work when it sends the task back: it comes closer to the spec, or goes in circles.
+VERDICTS = ("converges", "circles")
 
 ROLES = ("lead", "worker", "reviewer")
 
@@ -143,6 +154,26 @@ def iteration_of(task: dict) -> int:
     """The iteration of the task's worker: 1 for a task saved before the harness counted them."""
     value = task.get("iteration")
     return value if type(value) is int and value > 0 else 1
+
+
+def series_of(task: dict) -> int:
+    """How many iterations the worker had in this series: 1 for a task saved before the harness counted them."""
+    value = task.get("series")
+    return value if type(value) is int and value > 0 else 1
+
+
+def rounds_of(task: dict) -> list:
+    """Each time the reviewer sent the task back, the oldest first: none for a task saved before the harness kept
+    them."""
+    rounds = task.get("rounds")
+    return [item for item in rounds if isinstance(item, dict)] if isinstance(rounds, list) else []
+
+
+def stopped(task: dict) -> bool:
+    """Whether the reviewer sent the task back and its worker did not start: it waits in `delivery` for its lead."""
+    rounds = rounds_of(task)
+    return (task.get("phase") == "delivery" and task.get("needs_owner") is True and task.get("approved") is not True
+            and bool(rounds) and rounds[-1].get("iteration") == iteration_of(task))
 
 
 def check_done_days(days):
@@ -383,16 +414,23 @@ class Store:
             write_json(self.task_dir(task) / "task.json", record)
         return record
 
-    def set_phase(self, task: str, phase: str, note: str | None = None, note_from: str | None = None) -> dict:
+    def set_phase(self, task: str, phase: str, note: str | None = None, note_from: str | None = None,
+                  verdict: str | None = None, why: str | None = None) -> dict:
         """Moves task `task` to `phase` with `note`. Into `working` it is an iteration: the first one from `spec`, a
         new one from `delivery`, sent back by `note_from` (`reviewer` or `owner`, the owner when not said) with `note`,
-        what that iteration is to do. Any move takes the approval of the reviewer and the question for the owner."""
+        what that iteration is to do. Any move takes the approval of the reviewer and the question for the owner.
+
+        What the reviewer sends back is kept (`rounds`) with its `verdict` (one of `VERDICTS`) and `why`. After the last
+        iteration of the series, or with `circles`, the task does not move: it is `stopped`."""
         phase = phase_name(phase)
         if phase not in PHASES:
             raise HarnessError(f"a phase is one of {', '.join(PHASES)}")
         if note_from is not None and note_from not in NOTE_FROM:
             raise HarnessError(f"a note is from one of {', '.join(NOTE_FROM)}")
+        if verdict is not None and verdict not in VERDICTS:
+            raise HarnessError(f"a verdict is one of {', '.join(VERDICTS)}")
         note = check_note(note)
+        why = check_text(why, "why", MAX_NOTE) or None
 
         def change(record: dict) -> None:
             current = record.get("phase")
@@ -403,6 +441,25 @@ class Store:
             if phase != current and phase not in NEXT.get(current, set()):
                 allowed = ", ".join(sorted(NEXT.get(current, set()))) or "none"
                 raise HarnessError(f"task {task} is in {current}; it goes on to {allowed}")
+            if phase == "working" and current == "delivery" and note_from == "reviewer":
+                if stopped(record):
+                    raise HarnessError(f"task {task} was sent back already and waits for its lead")
+                record["rounds"] = [*rounds_of(record), {"iteration": iteration_of(record), "note": note,
+                                                         "verdict": verdict, "why": why}]
+                last = series_of(record) >= MAX_ITERATIONS
+                if last or verdict == "circles":
+                    said = ["The work goes in circles."] if verdict == "circles" else []
+                    if last:
+                        said.append(f"The worker reached the limit of {MAX_ITERATIONS} iterations.")
+                    if why:
+                        said.append(f"Why: {why}")
+                    if note:
+                        said.append(f"Still to fix: {note}")
+                    record.update({"note": "\n".join(said), "needs_owner": True, "approved": False})
+                    return
+                record["series"] = series_of(record) + 1
+            elif phase == "working" and current != "working" and note_from != "reviewer":
+                record["series"] = 1
             if phase == "done" and current != "done":
                 record["done_at"] = now()
             if phase == "working":
@@ -452,6 +509,7 @@ class Store:
                 raise HarnessError(f"task {task} is in {record.get('phase')}; only a done task is reopened")
             record["phase"] = "working"
             record["iteration"] = iteration_of(record) + 1
+            record["series"] = 1
             record["note"] = note
             record["request"] = note
             record["note_from"] = "owner"

@@ -392,6 +392,14 @@ class RunTest(RoleCase):
         self.store.set_phase(self.task, "delivery")
         self.assertEqual(self.store.claim_starts(), [])
 
+    def test_a_reviewer_in_a_sandbox_that_stops_the_task_asks_for_no_worker(self):
+        self.store.set_phase(self.task, "working")
+        self.store.set_phase(self.task, "delivery")
+        with mock.patch.dict(os.environ, {"HARNESS_INSIDE": "codex"}):
+            task = cli.move(self.store, self.task, "working", "say which currency", "reviewer", verdict="circles", why="unclear")
+        self.assertEqual((task["phase"], task["needs_owner"]), ("delivery", True))
+        self.assertNotIn("start", task)
+
     def test_a_role_that_ends_without_moving_its_task_on_waits_for_the_owner(self):
         cli.move(self.store, self.task, "working", None)
         self.until(lambda: self.store.task(self.task).get("needs_owner"), "the owner is told")

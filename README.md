@@ -46,7 +46,17 @@ checks it again. Only you close a task; a done one comes back as a new
 iteration with `harness task reopen`. Anyone may ask you a question
 (`harness task ask`), which marks the task until it moves on. The harness
 keeps no metrics: a task is its title, phase, note, iteration, branch and
-worktree, and the agent session of each role that runs on it.
+worktree, what its reviewer sent back, and the agent session of each role
+that runs on it.
+
+Each time the reviewer sends a task back it says whether the work comes
+closer to the spec (`converges`) or goes in circles (`circles`), and why.
+When it goes in circles, or after five iterations of the worker, the
+worker does not start again: the task stays in `delivery`, not approved,
+and waits for its lead (⚑) with why and what is still to fix. The lead
+makes the spec clear, with you where you decide, and sends the task to
+`working`, which starts a new series of five. `harness task show` has every
+round; a new worker or reviewer gets them in its first message.
 
 The control panel has a column for each phase, `Done` too. A done task
 shows there and in its lead's cockpit for 30 days; the head of the `Done`

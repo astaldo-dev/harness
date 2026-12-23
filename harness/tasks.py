@@ -8,7 +8,8 @@ folder of its own in the state, nothing in the folder itself), so the reviewer s
 (`change_of`), and only one task at a time is open there (`refuse_busy`).
 
 A task in `working` has its worker, one in `delivery` its reviewer (`harness.background`). The reviewer sends the task
-back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. A worker or a
+back to `working` or approves it; then only the owner closes it (`done`) or asks for another iteration. What it sends
+back needs its verdict (`need_verdict`), and may stop the task for its lead (`harness.store.stopped`). A worker or a
 reviewer runs with `HARNESS_TASK` in its environment: what only the owner decides (closing a task, opening a done one
 again) is refused there.
 
@@ -25,7 +26,7 @@ import subprocess
 from pathlib import Path
 
 from harness import agents, background
-from harness.store import HarnessError, Store, check_note, iteration_of, phase_name
+from harness.store import VERDICTS, HarnessError, Store, check_note, iteration_of, phase_name, rounds_of, stopped
 
 # The role that runs on a task in each phase.
 ROLE_OF_PHASE = {"working": "worker", "delivery": "reviewer"}
@@ -51,6 +52,16 @@ def note_from() -> str:
 def refuse_in_task(what: str, instead: str) -> None:
     if in_task():
         raise HarnessError(f"a worker or a reviewer does not {what}: {instead}")
+
+
+def need_verdict(task_id: str, note: str | None, verdict: str | None, why: str | None) -> None:
+    """Refuses to send a task back from its reviewer without what to fix, whether the work converges, and why."""
+    missing = [name for name, value in (("--note", note), ("--verdict", verdict), ("--why", why))
+               if not (value or "").strip()]
+    if missing:
+        raise HarnessError(f"sending task {task_id} back needs {', '.join(missing)}: harness task phase {task_id} working "
+                           f'--note "<what to fix>" --verdict {"|".join(VERDICTS)} --why "<why, in a sentence>" '
+                           "(converges: the work comes closer to the spec; circles: it does not, the lead takes over)")
 
 
 def run_git(repo: str, *args: str) -> subprocess.CompletedProcess:
@@ -234,6 +245,16 @@ def iteration_text(task: dict) -> str:
     return ""
 
 
+def rounds_text(task: dict) -> str:
+    """What the first message of a worker or a reviewer says of the rounds before: nothing when there were none."""
+    lines = []
+    for item in rounds_of(task):
+        verdict = ": ".join(part for part in (item.get("verdict"), item.get("why")) if part)
+        lines.append(f"\n- iteration {item.get('iteration')}" + (f" ({verdict})" if verdict else "")
+                     + f": {item.get('note') or '-'}")
+    return "\n\nWhat was sent back in review so far, the oldest first:" + "".join(lines) if lines else ""
+
+
 def prompt_for(store: Store, role: str, ref: str, resumed: bool = False) -> tuple[str | None, str, dict]:
     """The first message of `role` on lead or task `ref`, the folder it runs in and its environment. A lead whose
     session is `resumed` hears that instead of who it is: it goes on in the conversation it had."""
@@ -289,10 +310,12 @@ def prompt_for(store: Store, role: str, ref: str, resumed: bool = False) -> tupl
         if number > 1:
             asked = "the owner asked for" if task.get("note_from") != "reviewer" else "the reviewer sent back to fix"
             text += f" This is iteration {number}" + (f"; what {asked}: {request}" if request else "") + "."
-        text += (f" Send it back with `harness task phase {ref} working --note ...`; when it meets the spec, approve"
-                 f" it with `harness task approve {ref} --note ...`, never `done`: the owner closes it.")
+        text += (f" Send it back with `harness task phase {ref} working --note ... --verdict {'|'.join(VERDICTS)}"
+                 f" --why ...`; when it meets the spec, approve it with `harness task approve {ref} --note ...`,"
+                 " never `done`: the owner closes it.")
         if note and note != request:
             text += f" Last note: {note}"
+    text += rounds_text(task)
     return text, folder, {"HARNESS_TASK": ref, **({"HARNESS_LEAD": task["lead"]} if task.get("lead") else {})}
 
 
@@ -354,11 +377,12 @@ def serve_starts(store: Store) -> None:
 
 
 def move(store: Store, task_id: str, phase: str, note: str | None, note_from: str | None = None,
-         start: bool = True) -> dict:
+         start: bool = True, verdict: str | None = None, why: str | None = None) -> dict:
     """Moves the task to `phase` (`review`, the old name, is `delivery`); `working` starts its worker in the background
     (in its worktree, made first when it has a repository) and `delivery` its reviewer. `start=False` leaves the
     starting to the caller (`start_role`). A task does not start in a folder that is no repository while another one
-    is open there (`refuse_busy`); a done one leaves its snapshot of such a folder."""
+    is open there (`refuse_busy`); a done one leaves its snapshot of such a folder. A reviewer (`note_from`) sends a
+    task back only with its `verdict` and `why`; when that stops the task (`harness.store.stopped`), nothing starts."""
     phase = phase_name(phase)
     if phase == "working":
         task = store.task(task_id)
@@ -367,9 +391,12 @@ def move(store: Store, task_id: str, phase: str, note: str | None, note_from: st
                                "again")
         if task.get("phase") == "spec":
             refuse_busy(store, task)
+        if task.get("phase") == "delivery" and note_from == "reviewer":
+            need_verdict(task_id, note, verdict, why)
         if task.get("repo") and not task.get("worktree") and not agents.inside():
             make_worktree(store, task_id, None)
-    store.set_phase(task_id, phase, note, note_from)
+    if stopped(store.set_phase(task_id, phase, note, note_from, verdict, why)):
+        return store.task(task_id)
     if phase == "done":
         drop_snapshot(store, task_id)
     if start:
