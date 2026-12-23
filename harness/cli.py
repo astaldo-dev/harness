@@ -17,6 +17,10 @@
     harness task phase <task> <spec|working|delivery|done> [--note <text>]
                                   (working starts its worker, delivery its reviewer, in the background;
                                   review is the old name of delivery; done only by the owner or the lead)
+    harness task phase <task> working --note <what to fix> --verdict converges|circles --why <why>
+                                  (the reviewer sends it back: whether the work comes closer to the spec, and why;
+                                  with circles, or after the worker's fifth iteration in a series, the worker does
+                                  not start and the task waits for its lead in delivery)
     harness task approve <task> [--note <what was checked>]
                                   (the reviewer found it right: in delivery, it waits for the owner)
     harness task reopen <task> --note <what to do> [--base <branch>]
@@ -42,7 +46,9 @@ A task in `delivery` ends with the owner: the reviewer approves it, then the
 owner closes it (`phase done`) or asks for another iteration
 (`phase working --note`), which the worker does in the same worktree and on
 the same branch. A worker or a reviewer (`HARNESS_TASK` is set) can neither
-close a task nor reopen one.
+close a task nor reopen one. The lead or the owner starts a new series of
+iterations each time they send a task to `working` from another phase or
+reopen it; `task show` has every round the reviewer sent back (`rounds`).
 
 `run` starts the role's agent in the current terminal, in the folder of its
 lead or task: the lead runs so in its terminal of Panesmith. Workers and
@@ -68,7 +74,7 @@ import time
 from pathlib import Path
 
 from . import agents, background, sessions
-from .store import MAX_DONE_DAYS, NOTE_COLORS, PHASES, HarnessError, Store
+from .store import MAX_DONE_DAYS, NOTE_COLORS, PHASES, VERDICTS, HarnessError, Store, stopped
 from .tasks import (change_of, git, make_worktree, move, note_from, prompt_for, refuse_busy,  # noqa: F401
                     refuse_in_task, reopen, serve_starts)
 
@@ -447,7 +453,10 @@ def parser() -> argparse.ArgumentParser:
     phase = task.add_parser("phase")
     phase.add_argument("task")
     phase.add_argument("phase", choices=[*PHASES, "review"])
-    phase.add_argument("--note")
+    phase.add_argument("--note", help="what to fix or to do, or the answer to a question")
+    phase.add_argument("--verdict", choices=VERDICTS, help="of a reviewer that sends the task back: whether the work "
+                       "comes closer to the spec; with circles its lead takes over")
+    phase.add_argument("--why", help="of a reviewer: why it converges or goes in circles, in a sentence")
     approve = task.add_parser("approve")
     approve.add_argument("task")
     approve.add_argument("--note")
@@ -559,7 +568,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.phase == "done":
                     refuse_in_task("mark a task done", f"the owner closes it; a reviewer approves it with harness task "
                                    f"approve {args.task}")
-                print(line_of(move(store, args.task, args.phase, args.note, note_from())))
+                moved = move(store, args.task, args.phase, args.note, note_from(), verdict=args.verdict, why=args.why)
+                print(line_of(moved))
+                if stopped(moved):
+                    print("Its worker does not start: the task waits for its lead. Nothing more is to be done here.")
             elif args.action == "approve":
                 print(line_of(store.approve(args.task, args.note)))
             elif args.action == "reopen":

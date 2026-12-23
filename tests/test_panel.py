@@ -204,6 +204,16 @@ class PanelTest(TempCase):
         [shown] = self.panel.build()["tasks"]
         self.assertEqual((shown["approved"], shown["iteration"], shown["needs_owner"]), (True, 2, True))
 
+    def test_a_stopped_task_shows_why_as_a_question_does(self):
+        task = self.delivered(approve=False)
+        self.panel.build()
+        self.store.set_phase(task, "working", "say which currency", "reviewer", "circles", "the spec is unclear")
+        state = self.panel.build()
+        [shown] = state["tasks"]
+        note = "The work goes in circles.\nWhy: the spec is unclear\nStill to fix: say which currency"
+        self.assertEqual((shown["phase"], shown["approved"], shown["needs_owner"], shown["note"]), ("delivery", False, True, note))
+        self.assertIn("goes in circles", state["events"][0]["text"])
+
     def test_the_owner_closes_an_approved_task(self):
         task = self.delivered()
         self.panel.handle({"type": "task_done", "task": task})

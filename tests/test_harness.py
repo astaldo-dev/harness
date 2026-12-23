@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from harness import agents, cli  # noqa: E402
-from harness.store import DAY_MS, HarnessError, Store, shown_tasks  # noqa: E402
+from harness.store import DAY_MS, MAX_ITERATIONS, HarnessError, Store, shown_tasks, stopped  # noqa: E402
 
 
 def repository() -> str:
@@ -72,6 +72,77 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(HarnessError):
             self.store.set_phase(task, "working", "x", "lead")
         self.assertTrue(approved["approved"])
+
+    def sent_back(self, task: str, note: str = "fix it", verdict: str = "converges", why: str = "one test is left") -> dict:
+        """The worker hands the task over and its reviewer sends it back."""
+        self.store.set_phase(task, "delivery")
+        return self.store.set_phase(task, "working", note, "reviewer", verdict, why)
+
+    def test_the_fifth_iteration_of_a_series_starts_and_the_sixth_does_not(self):
+        task = self.store.new_task("Retry")["id"]
+        self.store.set_phase(task, "working")
+        for number in range(2, MAX_ITERATIONS + 1):
+            back = self.sent_back(task, f"fix {number}")
+            self.assertEqual((back["phase"], back["iteration"], back["needs_owner"]), ("working", number, False))
+        self.assertEqual(back["iteration"], 5)
+        held = self.sent_back(task, "the CHF test fails", why="only CHF is left")
+        self.assertEqual((held["phase"], held["iteration"], held["approved"], held["needs_owner"]), ("delivery", 5, False, True))
+        self.assertTrue(stopped(held))
+        self.assertEqual(held["note"], "The worker reached the limit of 5 iterations.\nWhy: only CHF is left\n"
+                                       "Still to fix: the CHF test fails")
+        self.assertEqual([item["iteration"] for item in held["rounds"]], [1, 2, 3, 4, 5])
+        # Its reviewer does not get past it by sending it back once more.
+        with self.assertRaises(HarnessError):
+            self.store.set_phase(task, "working", "fix it", "reviewer", "converges", "again")
+        self.assertEqual(len(self.store.task(task)["rounds"]), 5)
+
+    def test_the_lead_or_the_owner_starts_a_new_series_and_an_answer_does_not(self):
+        task = self.store.new_task("Retry")["id"]
+        self.store.set_phase(task, "working")
+        for _ in range(5):
+            self.sent_back(task)
+        on = self.store.set_phase(task, "working", "the spec says CHF now", "owner")
+        self.assertEqual((on["phase"], on["iteration"], on["series"], on["needs_owner"]), ("working", 6, 1, False))
+        self.assertEqual(len(on["rounds"]), 5, "the rounds before stay")
+        for _ in range(4):
+            self.assertEqual(self.sent_back(task)["phase"], "working")
+        self.store.ask_owner(task, "Which currency?")
+        self.assertEqual(self.store.set_phase(task, "working", "CHF", "owner")["series"], 5)
+        self.assertEqual(self.sent_back(task)["phase"], "delivery")
+        # Reopened, and sent back to the spec and on again, it starts anew too.
+        self.store.set_phase(task, "done")
+        again = self.store.reopen(task, "log the retries")
+        self.assertEqual((again["iteration"], again["series"]), (11, 1))
+        self.assertEqual(self.sent_back(task)["series"], 2)
+        self.store.set_phase(task, "spec")
+        self.assertEqual(self.store.set_phase(task, "working")["series"], 1)
+
+    def test_a_task_that_goes_in_circles_stops_in_that_round(self):
+        task = self.store.new_task("Retry")["id"]
+        self.store.set_phase(task, "working")
+        held = self.sent_back(task, "say which currency", "circles", "the spec does not name the currency (Payments)")
+        self.assertEqual((held["phase"], held["iteration"], held["approved"], held["needs_owner"]), ("delivery", 1, False, True))
+        self.assertEqual(held["note"], "The work goes in circles.\nWhy: the spec does not name the currency (Payments)\n"
+                                       "Still to fix: say which currency")
+        self.assertEqual(held["rounds"], [{"iteration": 1, "note": "say which currency", "verdict": "circles",
+                                           "why": "the spec does not name the currency (Payments)"}])
+        # The lead may have it reviewed again as it is.
+        self.assertFalse(stopped(self.store.set_phase(task, "delivery")))
+        self.assertEqual(self.store.set_phase(task, "working", "fix it", "reviewer", "converges", "clear now")["iteration"], 2)
+        with self.assertRaises(HarnessError):
+            self.sent_back(task, verdict="maybe")
+
+    def test_a_task_saved_before_the_rounds_goes_on(self):
+        task = self.store.new_task("Retry")["id"]
+        self.store.set_phase(task, "working")
+        path = self.store.task_dir(task) / "task.json"
+        record = json.loads(path.read_text())
+        del record["series"]
+        path.write_text(json.dumps(record | {"iteration": 7, "phase": "delivery"}))
+        self.assertFalse(stopped(self.store.task(task)))
+        back = self.store.set_phase(task, "working", "fix it", "reviewer", "converges", "one test is left")
+        self.assertEqual((back["phase"], back["iteration"], back["series"]), ("working", 8, 2))
+        self.assertEqual([item["iteration"] for item in back["rounds"]], [7])
 
     def test_the_reviewer_approves_a_task_in_delivery_and_it_waits_for_the_owner(self):
         task = self.store.new_task("Retry")["id"]
@@ -598,7 +669,8 @@ class CliTest(unittest.TestCase):
         repo = repository()
         task = self.delivered(repo)
         with mock.patch.dict(os.environ, {"HARNESS_TASK": task}):
-            self.assertEqual(self.harness("task", "phase", task, "working", "--note", "the CHF test fails")[0], 0)
+            self.assertEqual(self.harness("task", "phase", task, "working", "--note", "the CHF test fails",
+                                          "--verdict", "converges", "--why", "one test is left")[0], 0)
         shown = json.loads(self.harness("task", "show", task)[1])
         self.assertEqual((shown["iteration"], shown["note_from"]), (2, "reviewer"))
         store = Store()
@@ -627,6 +699,47 @@ class CliTest(unittest.TestCase):
         self.harness("task", "phase", first, "working")
         text, _, _ = cli.prompt_for(store, "worker", first)
         self.assertNotIn("iteration", text)
+
+    def test_a_reviewer_sends_a_task_back_only_with_a_verdict_and_why(self):
+        task = self.delivered(repository())
+        back = ("task", "phase", task, "working")
+        with mock.patch.dict(os.environ, {"HARNESS_TASK": task}):
+            for given, missing in (((), "--note, --verdict, --why"), (("--note", "fix it"), "--verdict, --why"),
+                                   (("--note", "fix it", "--verdict", "circles"), "--why"),
+                                   (("--note", "fix it", "--verdict", "circles", "--why", " "), "--why")):
+                code, _, err = self.harness(*back, *given)
+                self.assertEqual(code, 1)
+                self.assertIn(f"needs {missing}: ", err)
+            self.assertEqual(Store().task(task)["phase"], "delivery")
+            self.assertNotIn("rounds", Store().task(task))
+            code, out, _ = self.harness(*back, "--note", "say which currency", "--verdict", "circles", "--why", "the spec is unclear")
+        self.assertEqual(code, 0)
+        self.assertIn("delivery ⚑", out)
+        self.assertIn("does not start", out)
+        shown = json.loads(self.harness("task", "show", task)[1])
+        self.assertEqual(shown["rounds"], [{"iteration": 1, "note": "say which currency", "verdict": "circles", "why": "the spec is unclear"}])
+        # The lead needs none.
+        self.assertEqual(self.harness(*back, "--note", "CHF, the spec says so now")[0], 0)
+        self.assertEqual(Store().task(task)["phase"], "working")
+
+    def test_a_worker_and_a_reviewer_hear_of_the_rounds_before(self):
+        task = self.delivered(repository())
+        store = Store()
+        said = "What was sent back in review so far"
+        for role in ("worker", "reviewer"):
+            self.assertNotIn(said, cli.prompt_for(store, role, task)[0])
+        with mock.patch.dict(os.environ, {"HARNESS_TASK": task}):
+            for note, verdict, why in (("the CHF test fails", "converges", "one test is left"),
+                                       ("say which currency", "circles", "the spec is unclear")):
+                self.harness("task", "phase", task, "working", "--note", note, "--verdict", verdict, "--why", why)
+                self.harness("task", "phase", task, "delivery") if verdict == "converges" else None
+        self.harness("task", "phase", task, "working", "--note", "CHF, the spec says so now")
+        for role in ("worker", "reviewer"):
+            text = cli.prompt_for(store, role, task)[0]
+            self.assertIn(f"{said}, the oldest first:\n- iteration 1 (converges: one test is left): the CHF test fails"
+                          "\n- iteration 2 (circles: the spec is unclear): say which currency", text)
+            self.assertIn("CHF, the spec says so now", text)
+        self.assertIn("--verdict converges|circles --why", text)
 
     def done_task(self, repo: str, *more: str) -> tuple[str, dict]:
         task = self.delivered(repo, *more)
@@ -815,6 +928,16 @@ class BackgroundTest(unittest.TestCase):
         self.assertEqual(calls[-1][0][5], "harness:reviewer")
         self.assertEqual(self.store.task(self.task)["phase"], "delivery")
         self.assertEqual(len(calls), 4)
+
+    def test_a_stopped_task_starts_no_one(self):
+        self.store.set_phase(self.task, "working")
+        self.store.set_phase(self.task, "delivery")
+        with mock.patch("harness.background.start") as start:
+            held = cli.move(self.store, self.task, "working", "say which currency", "reviewer", verdict="circles", why="unclear")
+            self.assertTrue(stopped(held))
+            start.assert_not_called()
+            cli.move(self.store, self.task, "working", "CHF", "owner")
+        self.assertEqual([call.args[1] for call in start.call_args_list], ["worker"])
 
     def test_a_role_that_does_not_start_waits_for_the_lead(self):
         real = subprocess.run

@@ -21,11 +21,20 @@ in the background, where nobody talks to them.
   `harness task phase <task> working`. Its worker starts in the background
   (in a worktree of its own in a git repository); when it is done, its
   reviewer starts by itself.
-- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer:
-  answer what you can (`harness task phase <task> working --note "<answer>"`
-  starts its worker again) and bring the owner what only they decide.
-- A task in `delivery` marked ⚑ was approved by its reviewer and waits for
-  the owner. Tell them what came of it, and close it
+- Follow the tasks (`harness status`). A task marked ⚑ waits for an answer,
+  or in `delivery` was approved or stopped (below; `harness task show <task>`
+  says which: `approved`, and why in `note`). Answer what you can
+  (`harness task phase <task> working --note "<answer>"` starts its worker
+  again) and bring the owner what only they decide.
+- A task that was stopped goes in circles, or its worker used up the 5
+  iterations of a series. Read what was sent back in each round (`rounds`
+  in `harness task show <task>`) and make the spec clear where it was not;
+  what only the owner decides, go through with them. Then send it on:
+  `harness task phase <task> working --note "<what changed in the spec>"`,
+  which starts a new series of iterations. Never send it on without a
+  change of the spec or a clear instruction.
+- A task its reviewer approved waits for the owner. Tell them what came of
+  it, and close it
   (`harness task phase <task> done`) only when they say so. When they want
   more, give it to the worker as another iteration:
   `harness task phase <task> working --note "<what to do>"` (add to the spec
